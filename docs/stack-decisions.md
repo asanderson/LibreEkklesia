@@ -137,15 +137,17 @@ Test and scan set. All of it is development-only, pinned, and none of it ships i
 
 | Purpose | Tools |
 |---|---|
-| Backend tests and checks | pytest with its Django plugin, ruff, strict type checking |
-| Browser app tests and checks | Vitest, ESLint, vue-tsc |
+| Backend tests and checks | pytest with its Django plugin, ruff, strict type checking (mypy with django-stubs) |
+| Browser app tests and checks | Vitest, ESLint (with eslint-plugin-vue and typescript-eslint), vue-tsc |
 | End-to-end and accessibility | Playwright with axe checks on every page (the WCAG 2.2 AA gate) |
-| Dependency audit | pip-audit and npm audit on every change and nightly |
+| Dependency audit | pip-audit and npm audit on every change and nightly (the browser app runs `pnpm audit`, which reads npm's advisory data) |
 | Static analysis | CodeQL for Python and JavaScript |
 | Dynamic scan | ZAP baseline on every change; full active scan per release against a test deployment |
 | Image scan | Container image scan, with the scanner itself pinned by digest |
 
 This set is the "automated scans on every change" item of the security review gate in the scope document.
+
+**As built (P0-10, 29 November 2026).** The Checks, Audit and Bundle workflows in `.github/workflows/` run on every pull request and on `main`, and the `main` ruleset requires each of their jobs to pass before a merge. The Audit workflow also runs nightly, together with `tools/check_release_age.py`. Dependabot proposes version updates once a release is 7 days old and security updates at once (`.github/dependabot.yml`). Every Action is pinned by commit hash, and every workflow's token can only read the repository.
 
 ## 11. Defaults proposed by Claude (accepted 23 November 2026)
 
@@ -246,3 +248,4 @@ Facts looked up by web search during the interview. Sources were cited in the in
 - 28 November 2026: P0-08 built the frontend skeleton. Vue Router stays on the 4.x line, Vite's official Vue plugin is named in the build tools, and type checks skip declaration files until Vue 3.6, because of vue-i18n 11 (sections 5 and 14).
 - 28 November 2026: P0-09 built the bundle skeleton (section 7): pinned base images, Gunicorn, the single-worker lock and the start-up check for SQLite's full-text search (sections 2, 12 and 14).
 - 29 November 2026: uv moved from 0.11.32 to 0.13.4 for a critical advisory in its bundled certificate store (section 14). Dependabot's security update had already moved the web image's uv; `required-version` now matches it.
+- 29 November 2026: P0-10 named the check tools (mypy with django-stubs for strict typing; ESLint with eslint-plugin-vue and typescript-eslint; `pnpm audit` for the npm audit) and set up the required checks, nightly audits and Dependabot (section 10).

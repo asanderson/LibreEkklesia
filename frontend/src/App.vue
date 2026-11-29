@@ -10,9 +10,14 @@ const thirdPartyLicenses = `${import.meta.env.BASE_URL}licenses.md`;
 </script>
 
 <template>
-  <a class="skip-link" href="#main">{{ t("shell.skip") }}</a>
+  <a
+    class="skip-link"
+    href="#main"
+  >{{ t("shell.skip") }}</a>
   <header class="site-header">
-    <p class="site-name">{{ t("shell.siteName") }}</p>
+    <p class="site-name">
+      {{ t("shell.siteName") }}
+    </p>
     <nav :aria-label="t('shell.mainNav')">
       <ul>
         <li>
@@ -21,13 +26,19 @@ const thirdPartyLicenses = `${import.meta.env.BASE_URL}licenses.md`;
       </ul>
     </nav>
   </header>
-  <main id="main" tabindex="-1">
+  <main
+    id="main"
+    tabindex="-1"
+  >
     <RouterView />
   </main>
   <footer class="site-footer">
     <p>{{ t("shell.footer") }}</p>
     <!-- role="list": Safari drops list semantics from lists with list-style: none outside nav. -->
-    <ul class="footer-links" role="list">
+    <ul
+      class="footer-links"
+      role="list"
+    >
       <li>
         <a :href="sourceCode">{{ t("shell.sourceCode") }}</a>
       </li>

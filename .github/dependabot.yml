@@ -1,0 +1,39 @@
+# Version updates wait 7 days after a release, like every other dependency
+# (docs/stack-decisions.md, section 2). Security updates do not wait.
+# uv itself is not here: deploy/requirements-uv.txt and required-version in
+# backend/pyproject.toml must move together, and tools/check_pins.py fails when they differ.
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /backend
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      backend:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      browser-app:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /deploy
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

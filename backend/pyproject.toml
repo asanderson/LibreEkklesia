@@ -20,11 +20,42 @@ add-bounds = "minor"
 
 [dependency-groups]
 dev = [
+    "django-stubs>=6.1.2,<6.2.0",
+    "mypy>=2.4.1,<2.5.0",
+    "pip-audit>=2.10.1,<2.11.0",
     "pytest>=9.2.0,<9.3.0",
     "pytest-django>=4.14.0,<4.15.0",
+    "ruff>=0.17.6,<0.17.7",
 ]
 
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "config.settings.test"
 pythonpath = ["."]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, import order, bugbear, pyupgrade, Django, bandit (security), pylint
+# and ruff's own rules.
+select = ["E", "W", "F", "I", "B", "UP", "DJ", "S", "PL", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests assert, compare against literal values and use throwaway secrets.
+# They also run the project's own commands in a fresh interpreter.
+"tests/**" = ["S101", "S105", "S106", "S603", "PLR2004"]
+
+[tool.mypy]
+strict = true
+python_version = "3.13"
+plugins = ["mypy_django_plugin.main"]
+
+[tool.django-stubs]
+django_settings_module = "config.settings.test"
+
+# django-allauth ships no type information.
+[[tool.mypy.overrides]]
+module = ["allauth.*"]
+ignore_missing_imports = true
