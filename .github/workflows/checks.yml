@@ -1,0 +1,107 @@
+# Lint, strict type checks and tests for the backend and the browser app, on every change
+# (task P0-10). Dependency audits run in audit.yml, the bundle in bundle.yml.
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A pull request's newer push replaces its older run. Each commit on main has its own group,
+  # so every one of them gets a run.
+  group: checks-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  backend:
+    name: Backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Check that pinned versions agree
+        run: |
+          python3 -m unittest discover -s tools
+          python3 tools/check_pins.py
+
+      - name: Install uv from its pinned hashes
+        run: |
+          python3 -m venv "$RUNNER_TEMP/uv-venv"
+          "$RUNNER_TEMP/uv-venv/bin/pip" install --require-hashes --only-binary :all: \
+            --requirement deploy/requirements-uv.txt
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$RUNNER_TEMP/uv-venv/bin/uv" "$RUNNER_TEMP/bin/uv"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Install the backend from uv.lock
+        working-directory: backend
+        run: uv sync --locked
+
+      # The backend's configuration also covers the Python in deploy/ and tools/: two of those
+      # files ship in the web image.
+      - name: Lint (ruff)
+        working-directory: backend
+        run: uv run --locked ruff check --config pyproject.toml . ../deploy ../tools
+
+      - name: Formatting (ruff)
+        working-directory: backend
+        run: uv run --locked ruff format --config pyproject.toml --check . ../deploy ../tools
+
+      - name: Strict type check (mypy)
+        working-directory: backend
+        run: uv run --locked mypy . ../deploy ../tools
+
+      - name: Tests (pytest)
+        working-directory: backend
+        run: uv run --locked pytest
+
+  browser-app:
+    name: Browser app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node (the version the Caddy image builds with)
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22.23.5
+          package-manager-cache: false
+
+      - name: Install pnpm (the release and hash in package.json)
+        run: corepack enable
+
+      - name: Install the browser app from pnpm-lock.yaml
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint (ESLint)
+        run: pnpm run lint
+
+      - name: Type check (vue-tsc)
+        run: pnpm run typecheck
+
+      - name: Tests (Vitest)
+        run: pnpm test
+
+      - name: Generated client matches the API description
+        run: pnpm run api:check
+
+      - name: Build
+        run: pnpm run build

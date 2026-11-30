@@ -15,7 +15,7 @@ from django.core.management.base import BaseCommand, CommandError
 class Command(BaseCommand):
     help = "Run the one task worker (django-tasks-db's db_worker) under a lock on the data volume."
 
-    def handle(self, *args, **options):
+    def handle(self, *args: object, **options: object) -> None:
         lock_path = settings.DATA_DIR / "worker.lock"
         with open(lock_path, "a") as lock:
             try:

@@ -1,0 +1,57 @@
+# Version updates wait 7 days after a release (the cooldown), like every other dependency
+# (docs/stack-decisions.md, section 2), and every update must pass the required checks.
+# Security updates skip the cooldown for npm and the backend. The backend's still meet
+# exclude-newer in backend/pyproject.toml: a fix younger than 7 days needs an
+# exclude-newer-package entry by hand. Docker has no security updates; refreshed base images
+# arrive as version updates after the cooldown. uv itself is not managed here: CI and the web
+# image install the version in deploy/requirements-uv.txt, and tools/check_pins.py keeps it at
+# or above the backend's required-version.
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /backend
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      backend:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      browser-app:
+        update-types: [minor, patch]
+    ignore:
+      # Held back by docs/stack-decisions.md, section 5: TypeScript stays on 5.9 until vue-tsc
+      # and openapi-typescript support 7, and Vue Router stays on the 4.x line.
+      - dependency-name: typescript
+        versions: [">=6.0.0"]
+      - dependency-name: vue-router
+        versions: [">=5.0.0"]
+
+  - package-ecosystem: docker
+    directory: /deploy
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      # The images stay on Python 3.13 and Node 22. Python's patch releases, Node's later
+      # releases on the 22 line (its security fixes) and rebuilds still come.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

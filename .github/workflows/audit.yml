@@ -1,0 +1,102 @@
+# Known-vulnerability audits of both lockfiles, on every change and every night, plus a nightly
+# check that the 7-day release-age delay still works (docs/stack-decisions.md, sections 2 and 10).
+name: Audit
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A pull request's newer push replaces its older run. Each commit on main, and each night,
+  # has its own group, so every one of them gets a run.
+  group: audit-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install uv from its pinned hashes
+        run: |
+          python3 -m venv "$RUNNER_TEMP/uv-venv"
+          "$RUNNER_TEMP/uv-venv/bin/pip" install --require-hashes --only-binary :all: \
+            --requirement deploy/requirements-uv.txt
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$RUNNER_TEMP/uv-venv/bin/uv" "$RUNNER_TEMP/bin/uv"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Audit the backend (pip-audit)
+        working-directory: backend
+        run: |
+          uv sync --locked
+          uv run --locked pip-audit --strict --progress-spinner off --vulnerability-service osv
+
+      # The browser app is audited even when the backend audit found something.
+      - name: Set up Node
+        if: ${{ !cancelled() }}
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22.23.5
+          package-manager-cache: false
+
+      - name: Audit the browser app (pnpm audit, npm's advisory data)
+        if: ${{ !cancelled() }}
+        working-directory: frontend
+        run: |
+          corepack enable
+          pnpm audit
+
+  release-age:
+    name: Release-age delay
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install uv from its pinned hashes
+        run: |
+          python3 -m venv "$RUNNER_TEMP/uv-venv"
+          "$RUNNER_TEMP/uv-venv/bin/pip" install --require-hashes --only-binary :all: \
+            --requirement deploy/requirements-uv.txt
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$RUNNER_TEMP/uv-venv/bin/uv" "$RUNNER_TEMP/bin/uv"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Node and pnpm
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22.23.5
+          package-manager-cache: false
+
+      - name: Check that uv and pnpm still refuse releases younger than 7 days
+        run: |
+          (cd frontend && corepack enable)
+          status=0
+          python3 tools/check_release_age.py || status=$?
+          if [ "$status" -eq 2 ]; then
+            echo "::warning::The release-age check was inconclusive (exit 2); its log says why."
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi

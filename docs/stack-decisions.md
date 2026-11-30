@@ -46,11 +46,13 @@ Five rules. They apply to the backend, the browser app, build tools and the rele
 
 **Tools (settled by spike P0-05, 26 November 2026).**
 
-- **Python: uv.** `backend/pyproject.toml` holds version ranges and `backend/uv.lock` pins exact versions with hashes, so the lockfile is the pin. `add-bounds = "minor"` makes `uv add` cap each new range below the next minor version. `exclude-newer = "7 days"` holds back new uploads, and the lockfile keeps that setting relative. uv itself is pinned through `required-version`.
+- **Python: uv.** `backend/pyproject.toml` holds version ranges and `backend/uv.lock` pins exact versions with hashes, so the lockfile is the pin. `add-bounds = "minor"` makes `uv add` cap each new range below the next minor version. `exclude-newer = "7 days"` holds back new uploads, and the lockfile keeps that setting relative. uv itself has a minimum version through `required-version` (owner, 29 November 2026), so Dependabot's own, newer uv can update the lockfile. CI and the web image install exactly the version in `deploy/requirements-uv.txt`, from hashes, and `tools/check_pins.py` keeps it at or above the minimum.
 - **Browser app: pnpm.** `frontend/package.json` pins exact versions (`saveExact`) and `frontend/pnpm-lock.yaml` adds integrity hashes. `minimumReleaseAge: 10080` (7 days) holds back new releases. pnpm is pinned through `packageManager`, and `onlyBuiltDependencies: []` keeps dependency install scripts off unless a package is allowed by name.
 - **Vendored frontend files.** The browser app is built into the release image, so a church's server never contacts a package registry. Build output (`dist/`) is not committed.
 - **Security-fix exception.** Python: add the package to `exclude-newer-package` in `backend/pyproject.toml`, with a cutoff just after the fix's upload. Browser app: add it to `minimumReleaseAgeExclude` in `frontend/pnpm-workspace.yaml`. Name the advisory in the pull request, and remove the exception once the release is older than 7 days.
 - **Container images.** The Dockerfiles in `deploy/` pin base images by digest, chosen from the history in docker-library's repo-info records at least 7 days old. Inside the builds, uv is installed from hashes (`deploy/requirements-uv.txt`) and Corepack checks pnpm against the hash in `packageManager`.
+- **Dependabot.** `.github/dependabot.yml` proposes version updates once a release is 7 days old (the cooldown), and every update must pass the required checks. Security updates skip the cooldown for npm and the backend. A backend fix younger than 7 days still needs an `exclude-newer-package` entry by hand, because uv applies `exclude-newer` to Dependabot too. Docker has no security updates: refreshed base images arrive as version updates after the cooldown. Dependabot's npm security updates resolve with pnpm's release-age setting off, so check the ages of what such an update adds before merging it.
+- **Advisories with no fix yet.** When an advisory blocks every pull request and no fixed release exists, ignore that advisory by its ID, with a reason and an end date (pip-audit's `--ignore-vuln` in `.github/workflows/audit.yml`, pnpm's `auditConfig.ignoreGhsas`). Never remove the required check instead.
 - **Check.** `tools/check_release_age.py` takes the newest release younger than 7 days on each side and tries to add it. It passes only when both are refused because of their age, fails when either is accepted, and reports inconclusive when nothing young enough exists.
 
 ## 3. Backend
@@ -137,15 +139,17 @@ Test and scan set. All of it is development-only, pinned, and none of it ships i
 
 | Purpose | Tools |
 |---|---|
-| Backend tests and checks | pytest with its Django plugin, ruff, strict type checking |
-| Browser app tests and checks | Vitest, ESLint, vue-tsc |
+| Backend tests and checks | pytest with its Django plugin, ruff, strict type checking (mypy with django-stubs) |
+| Browser app tests and checks | Vitest, ESLint (with eslint-plugin-vue and typescript-eslint), vue-tsc |
 | End-to-end and accessibility | Playwright with axe checks on every page (the WCAG 2.2 AA gate) |
-| Dependency audit | pip-audit and npm audit on every change and nightly |
+| Dependency audit | pip-audit and npm audit on every change and nightly (the browser app runs `pnpm audit`, which reads npm's advisory data) |
 | Static analysis | CodeQL for Python and JavaScript |
 | Dynamic scan | ZAP baseline on every change; full active scan per release against a test deployment |
 | Image scan | Container image scan, with the scanner itself pinned by digest |
 
 This set is the "automated scans on every change" item of the security review gate in the scope document.
+
+**As built (P0-10, 29 November 2026).** The Checks, Audit and Bundle workflows in `.github/workflows/` run on every pull request and on `main`, and the `main` ruleset requires four of their jobs to pass before a merge: Backend, Browser app, Dependency audit and Compose smoke test. The nightly Release-age delay job is not required. The Audit workflow also runs nightly, together with `tools/check_release_age.py`. Dependabot proposes version updates once a release is 7 days old, and security updates per ecosystem, as section 2 describes (`.github/dependabot.yml`). Every Action is pinned by commit hash, and every workflow's token can only read the repository.
 
 ## 11. Defaults proposed by Claude (accepted 23 November 2026)
 
@@ -246,3 +250,5 @@ Facts looked up by web search during the interview. Sources were cited in the in
 - 28 November 2026: P0-08 built the frontend skeleton. Vue Router stays on the 4.x line, Vite's official Vue plugin is named in the build tools, and type checks skip declaration files until Vue 3.6, because of vue-i18n 11 (sections 5 and 14).
 - 28 November 2026: P0-09 built the bundle skeleton (section 7): pinned base images, Gunicorn, the single-worker lock and the start-up check for SQLite's full-text search (sections 2, 12 and 14).
 - 29 November 2026: uv moved from 0.11.32 to 0.13.4 for a critical advisory in its bundled certificate store (section 14). Dependabot's security update had already moved the web image's uv; `required-version` now matches it.
+- 29 November 2026: P0-10 named the check tools (mypy with django-stubs for strict typing; ESLint with eslint-plugin-vue and typescript-eslint; `pnpm audit` for the npm audit) and made the Backend, Browser app, Dependency audit and Compose smoke test checks required on `main`, with nightly audits and Dependabot (sections 2 and 10).
+- 29 November 2026: the owner made uv's `required-version` a minimum (`>=0.13.4`) instead of an exact pin, so Dependabot can update the backend lockfile. CI and the web image still install one exact, hashed uv (section 2).

@@ -22,19 +22,20 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WINDOW = dt.timedelta(days=7)
-NOW = dt.datetime.now(dt.timezone.utc)
+NOW = dt.datetime.now(dt.UTC)
 TIMEOUT = 180  # seconds per tool run
 
 
-def parse_time(stamp):
+def parse_time(stamp: str) -> dt.datetime:
     return dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
-def newest_in_window(published):
+def newest_in_window(published: dict[str, dt.datetime]) -> tuple[str, dt.datetime] | None:
     """Return (version, time) of the newest release inside the window, or None."""
     recent = [(when, version) for version, when in published.items() if NOW - when < WINDOW]
     if not recent:
@@ -43,7 +44,7 @@ def newest_in_window(published):
     return version, when
 
 
-def pypi_releases(name):
+def pypi_releases(name: str) -> dict[str, dt.datetime]:
     with urllib.request.urlopen(f"https://pypi.org/pypi/{name}/json", timeout=30) as response:
         releases = json.load(response)["releases"]
     return {
@@ -53,27 +54,40 @@ def pypi_releases(name):
     }
 
 
-def npm_releases(name):
+def npm_releases(name: str) -> dict[str, dt.datetime]:
     output = subprocess.run(
         ["npm", "view", name, "time", "--json"],
-        capture_output=True, text=True, check=True, timeout=TIMEOUT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=TIMEOUT,
     ).stdout
     times = json.loads(output)
     return {v: parse_time(t) for v, t in times.items() if v not in ("created", "modified")}
 
 
-def refused(command, project, reason):
+def refused(command: list[str], project: Path, reason: str) -> tuple[bool, str]:
     """Run command in a throwaway copy; True only if it fails because of the release-age rule."""
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / project.name
         shutil.copytree(project, work, ignore=shutil.ignore_patterns("node_modules", ".venv"))
-        result = subprocess.run(command, cwd=work, capture_output=True, text=True, timeout=TIMEOUT)
-        lines = [line.strip() for line in (result.stderr + result.stdout).splitlines() if line.strip()]
+        result = subprocess.run(
+            command, cwd=work, capture_output=True, text=True, timeout=TIMEOUT, check=False
+        )
+        lines = [
+            line.strip() for line in (result.stderr + result.stdout).splitlines() if line.strip()
+        ]
         why = next((line for line in lines if reason in line), "")
         return result.returncode != 0 and bool(why), why or (lines[-1] if lines else "")
 
 
-def check(label, releases, make_command, project, reason):
+def check(
+    label: str,
+    releases: dict[str, dt.datetime],
+    make_command: Callable[[str], list[str]],
+    project: Path,
+    reason: str,
+) -> str:
     """Return 'pass', 'fail' or 'inconclusive'."""
     found = newest_in_window(releases)
     if found is None:
@@ -86,18 +100,22 @@ def check(label, releases, make_command, project, reason):
     return "pass" if ok else "fail"
 
 
-def main():
+def main() -> None:
     try:
         results = [
             check(
-                "PyPI boto3", pypi_releases("boto3"),
+                "PyPI boto3",
+                pypi_releases("boto3"),
                 lambda v: ["uv", "add", "--no-sync", f"boto3=={v}"],
-                ROOT / "backend", "exclude-newer",
+                ROOT / "backend",
+                "exclude-newer",
             ),
             check(
-                "npm typescript", npm_releases("typescript"),
+                "npm typescript",
+                npm_releases("typescript"),
                 lambda v: ["pnpm", "add", "--lockfile-only", f"typescript@{v}"],
-                ROOT / "frontend", "minimumReleaseAge",
+                ROOT / "frontend",
+                "minimumReleaseAge",
             ),
         ]
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

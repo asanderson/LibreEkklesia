@@ -20,5 +20,7 @@ onMounted(async () => {
 <template>
   <h1>{{ t("home.title") }}</h1>
   <p>{{ t("home.intro") }}</p>
-  <p role="status">{{ t(`home.api.${status}`) }}</p>
+  <p role="status">
+    {{ t(`home.api.${status}`) }}
+  </p>
 </template>

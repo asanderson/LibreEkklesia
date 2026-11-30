@@ -13,7 +13,7 @@ from .base import *  # noqa: F403
 from .base import DATABASES
 
 
-def _required(name):
+def _required(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
         raise ImproperlyConfigured(f"Set the {name} environment variable.")
@@ -31,10 +31,13 @@ MEDIA_ROOT = DATA_DIR / "media"
 PUBLIC_SITE_ROOT = DATA_DIR / "site"
 
 SECRET_KEY = _required("DJANGO_SECRET_KEY")
-if len(SECRET_KEY) < 50 or len(set(SECRET_KEY)) < 5 or SECRET_KEY.startswith("django-insecure-"):
+# The same thresholds as Django's own deploy check (security.W009).
+if len(SECRET_KEY) < 50 or len(set(SECRET_KEY)) < 5 or SECRET_KEY.startswith("django-insecure-"):  # noqa: PLR2004
     raise ImproperlyConfigured("DJANGO_SECRET_KEY is too weak: use at least 50 random characters.")
 
-ALLOWED_HOSTS = [host.strip() for host in _required("DJANGO_ALLOWED_HOSTS").split(",") if host.strip()]
+ALLOWED_HOSTS = [
+    host.strip() for host in _required("DJANGO_ALLOWED_HOSTS").split(",") if host.strip()
+]
 if not ALLOWED_HOSTS or "*" in ALLOWED_HOSTS:
     raise ImproperlyConfigured("DJANGO_ALLOWED_HOSTS must name the site's hosts, not '*'.")
 
