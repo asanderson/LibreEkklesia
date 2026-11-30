@@ -13,7 +13,8 @@ permissions:
 
 concurrency:
   group: checks-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push replaces a pull request's run; runs on main always finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   backend:
@@ -27,12 +28,15 @@ jobs:
           persist-credentials: false
 
       - name: Check that pinned versions agree
-        run: python3 tools/check_pins.py
+        run: |
+          python3 -m unittest discover -s tools
+          python3 tools/check_pins.py
 
       - name: Install uv from its pinned hashes
         run: |
           python3 -m venv "$RUNNER_TEMP/uv-venv"
-          "$RUNNER_TEMP/uv-venv/bin/pip" install --require-hashes --requirement deploy/requirements-uv.txt
+          "$RUNNER_TEMP/uv-venv/bin/pip" install --require-hashes --only-binary :all: \
+            --requirement deploy/requirements-uv.txt
           mkdir -p "$RUNNER_TEMP/bin"
           ln -s "$RUNNER_TEMP/uv-venv/bin/uv" "$RUNNER_TEMP/bin/uv"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
@@ -41,17 +45,19 @@ jobs:
         working-directory: backend
         run: uv sync --locked
 
+      # The backend's configuration also covers the Python in deploy/ and tools/: two of those
+      # files ship in the web image.
       - name: Lint (ruff)
         working-directory: backend
-        run: uv run --locked ruff check .
+        run: uv run --locked ruff check --config pyproject.toml . ../deploy ../tools
 
       - name: Formatting (ruff)
         working-directory: backend
-        run: uv run --locked ruff format --check .
+        run: uv run --locked ruff format --config pyproject.toml --check . ../deploy ../tools
 
       - name: Strict type check (mypy)
         working-directory: backend
-        run: uv run --locked mypy .
+        run: uv run --locked mypy . ../deploy ../tools
 
       - name: Tests (pytest)
         working-directory: backend

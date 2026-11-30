@@ -10,7 +10,7 @@ worker_class = "sync"
 workers = int(os.environ.get("GUNICORN_WORKERS", "2"))
 timeout = 30
 # The container's file system is read-only; /dev/shm is memory-backed.
-worker_tmp_dir = "/dev/shm"
+worker_tmp_dir = "/dev/shm"  # noqa: S108 (private to the container)
 # Errors go to standard error, where Docker keeps them on the server.
 errorlog = "-"
 # Gunicorn 25.1 and later open a control socket that can add workers, reload and shut down.

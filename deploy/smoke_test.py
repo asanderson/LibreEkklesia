@@ -33,20 +33,29 @@ def check(ok: bool, label: str) -> None:
 
 def compose(*args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["docker", "compose", *args], capture_output=True, text=True, timeout=timeout
+        ["docker", "compose", *args], capture_output=True, text=True, timeout=timeout, check=False
     )
 
 
-def fetch(path: str, *, scheme: str = "https", context=None, headers=None, method="GET", body=None):
+def fetch(
+    path: str,
+    *,
+    scheme: str = "https",
+    context: ssl.SSLContext | None = None,
+    headers: dict[str, str] | None = None,
+    method: str = "GET",
+    body: bytes | None = None,
+) -> tuple[http.client.HTTPResponse, bytes]:
+    connection: http.client.HTTPConnection
     if scheme == "https":
         connection = http.client.HTTPSConnection(HOST, 443, context=context, timeout=10)
     else:
         connection = http.client.HTTPConnection(HOST, 80, timeout=10)
     connection.request(method, path, body=body, headers=headers or {})
     response = connection.getresponse()
-    body = response.read()
+    content = response.read()
     connection.close()
-    return response, body
+    return response, content
 
 
 def local_authority(folder: pathlib.Path) -> ssl.SSLContext:
@@ -72,7 +81,7 @@ def wait_for_health(context: ssl.SSLContext) -> None:
     raise SystemExit("https://localhost/api/health never answered 200")
 
 
-def static_headers_ok(response) -> bool:
+def static_headers_ok(response: http.client.HTTPResponse) -> bool:
     return (
         response.getheader("Content-Security-Policy") == DJANGO_CSP
         and response.getheader("Strict-Transport-Security") == HSTS
@@ -135,10 +144,16 @@ def main() -> None:
             "error responses from Caddy carry the security headers too",
         )
         response, _ = fetch(
-            "/api/health", context=context, method="POST", body=b"x" * 1_500_000,
+            "/api/health",
+            context=context,
+            method="POST",
+            body=b"x" * 1_500_000,
             headers={"Content-Type": "application/octet-stream"},
         )
-        check(response.status == 413, f"Caddy refuses an API request body over 1 MB ({response.status})")
+        check(
+            response.status == 413,
+            f"Caddy refuses an API request body over 1 MB ({response.status})",
+        )
         response, _ = fetch("/app", context=context)
         check(
             response.status in (301, 308) and response.getheader("Location") == "/app/",
@@ -157,7 +172,11 @@ def main() -> None:
         probe = f"smoke-test-{secrets.token_hex(8)}.html"
         page = "<!doctype html><title>Site</title><p>Published by the web container</p>"
         write = compose(
-            "exec", "-T", "web", "python", "-c",
+            "exec",
+            "-T",
+            "web",
+            "python",
+            "-c",
             f"import pathlib; pathlib.Path('/data/site/{probe}').write_text({page!r})",
         )
         response, body = fetch(f"/{probe}", context=context)
@@ -186,16 +205,17 @@ def main() -> None:
     )
     check(
         deploy_check.returncode == 0 and "no issues" in deploy_check.stdout,
-        f"the deploy check passes inside the web image, FTS5 included (SQLite {version.stdout.strip()})",
+        "the deploy check passes inside the web image, FTS5 included"
+        f" (SQLite {version.stdout.strip()})",
     )
     user = compose("exec", "-T", "web", "id", "-u")
     check(user.stdout.strip() == "10001", "the web container runs as a non-root user")
     caddy_user = compose("exec", "-T", "caddy", "id", "-u")
     check(caddy_user.stdout.strip() == "10002", "Caddy runs as a non-root user")
     adapted = compose("exec", "-T", "caddy", "caddy", "adapt", "--config", "/etc/caddy/Caddyfile")
-    limits = {"max_size": [], "request_buffers": []}
+    limits: dict[str, list[int]] = {"max_size": [], "request_buffers": []}
 
-    def collect(node):
+    def collect(node: object) -> None:
         if isinstance(node, dict):
             for key, value in node.items():
                 if key in limits:
@@ -214,9 +234,23 @@ def main() -> None:
         f"Caddy holds a whole API request body before Gunicorn sees any of it {limits}",
     )
     baked = subprocess.run(
-        ["docker", "run", "--rm", "--entrypoint", "find", "libreekklesia-caddy:dev",
-         "/data", "/config", "/tmp", "-type", "f"],
-        capture_output=True, text=True, timeout=120,
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--entrypoint",
+            "find",
+            "libreekklesia-caddy:dev",
+            "/data",
+            "/config",
+            "/tmp",
+            "-type",
+            "f",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
     )
     check(
         baked.returncode == 0 and not baked.stdout.strip(),
@@ -241,7 +275,11 @@ def main() -> None:
         f"the web container publishes no ports {published}",
     )
     roundtrip = compose(
-        "exec", "-T", "web", "python", "-c",
+        "exec",
+        "-T",
+        "web",
+        "python",
+        "-c",
         "import django, time\n"
         "django.setup()\n"
         "from core.tasks import ping\n"
@@ -255,7 +293,8 @@ def main() -> None:
     )
     check(
         roundtrip.stdout.split() == ["SUCCESSFUL", "pong"],
-        f"the task worker runs a queued task ({roundtrip.stdout.strip() or roundtrip.stderr.strip()[-200:]})",
+        "the task worker runs a queued task"
+        f" ({roundtrip.stdout.strip() or roundtrip.stderr.strip()[-200:]})",
     )
     web_logs = compose("logs", "--no-color", "web")
     errors = [line for line in web_logs.stdout.splitlines() if "[ERROR]" in line]
@@ -271,7 +310,8 @@ def main() -> None:
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if os.environ.get("GITHUB_ACTIONS"):
         lines = "%0A".join(("PASS " if ok else "FAIL ") + label for ok, label in RESULTS)
-        print(f"::notice title=Bundle smoke test ({len(RESULTS) - len(failed)} of {len(RESULTS)} passed)::{lines}")
+        passed = len(RESULTS) - len(failed)
+        print(f"::notice title=Bundle smoke test ({passed} of {len(RESULTS)} passed)::{lines}")
         for label in failed[:10]:
             print(f"::error title=Bundle smoke test::{label}")
     if summary:

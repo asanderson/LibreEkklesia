@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [tool.uv]
-required-version = "==0.13.4"
+required-version = ">=0.13.4"
 package = false
 exclude-newer = "7 days"
 add-bounds = "minor"
@@ -46,6 +46,11 @@ select = ["E", "W", "F", "I", "B", "UP", "DJ", "S", "PL", "RUF"]
 # Tests assert, compare against literal values and use throwaway secrets.
 # They also run the project's own commands in a fresh interpreter.
 "tests/**" = ["S101", "S105", "S106", "S603", "PLR2004"]
+# Repository and deployment tooling, checked with this configuration from backend/ (Checks
+# workflow): scripts that run the project's own tools, fetch from fixed addresses and probe a
+# running bundle step by step.
+"../tools/**" = ["S310", "S603", "S607", "PLR2004"]
+"../deploy/smoke_test.py" = ["S108", "S603", "S607", "PLR0913", "PLR0915", "PLR2004"]
 
 [tool.mypy]
 strict = true

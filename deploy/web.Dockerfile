@@ -10,7 +10,7 @@ WORKDIR /app
 # uv builds the virtual environment from backend/uv.lock and stays out of the final image.
 FROM base AS build
 COPY deploy/requirements-uv.txt /tmp/requirements-uv.txt
-RUN pip install --no-cache-dir --require-hashes --requirement /tmp/requirements-uv.txt
+RUN pip install --no-cache-dir --require-hashes --only-binary :all: --requirement /tmp/requirements-uv.txt
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
