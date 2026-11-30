@@ -42,11 +42,12 @@ updates:
     cooldown:
       default-days: 7
     ignore:
-      # Python 3.13 and Node 22 are the project's lines; patch releases and rebuilds still come.
+      # The images stay on Python 3.13 and Node 22. Python's patch releases, Node's later
+      # releases on the 22 line (its security fixes) and rebuilds still come.
       - dependency-name: python
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: node
-        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /

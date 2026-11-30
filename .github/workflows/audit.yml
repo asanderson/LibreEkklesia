@@ -14,8 +14,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: audit-${{ github.ref }}-${{ github.event_name }}
-  # A newer push replaces a pull request's run; runs on main always finish.
+  # A pull request's newer push replaces its older run. Each commit on main, and each night,
+  # has its own group, so every one of them gets a run.
+  group: audit-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

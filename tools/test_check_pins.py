@@ -32,6 +32,17 @@ class NodeTest(unittest.TestCase):
         problem = check_pins.node_problem(self.DOCKERFILE, {"a.yml": "node-version: 22.23.6\n"})
         self.assertIn("a.yml sets up 22.23.6", problem or "")
 
+    def test_quoted_versions_are_read_too(self) -> None:
+        for value in ('"22.23.6"', "'24.11.0'"):
+            problem = check_pins.node_problem(
+                self.DOCKERFILE, {"a.yml": f"node-version: {value}\n"}
+            )
+            self.assertIn("a.yml sets up", problem or "")
+
+    def test_a_node_version_file_fails(self) -> None:
+        problem = check_pins.node_problem(self.DOCKERFILE, {"a.yml": "node-version-file: .nvmrc\n"})
+        self.assertIn("node-version-file", problem or "")
+
 
 class PythonTest(unittest.TestCase):
     DOCKERFILE = "FROM python:3.13.18-slim-trixie@sha256:abc AS base\n"

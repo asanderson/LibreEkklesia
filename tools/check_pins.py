@@ -46,7 +46,9 @@ def node_problem(dockerfile: str, workflows: dict[str, str]) -> str | None:
         return "Node: deploy/caddy.Dockerfile names no exact Node version."
     image = match.group(1)
     for name, text in sorted(workflows.items()):
-        for found in re.findall(r"node-version:\s*([\d.]+)", text):
+        if "node-version-file:" in text:
+            return f"Node: {name} reads node-version-file; set node-version: {image} instead."
+        for found in re.findall(r"node-version:\s*[\"']?([^\"'\s#]+)", text):
             if found != image:
                 return f"Node: {name} sets up {found}, but the Caddy image builds with {image}."
     return None
