@@ -6,7 +6,7 @@ license = "AGPL-3.0-only"
 requires-python = ">=3.13"
 dependencies = [
     "django>=6.1,<6.2",
-    "django-allauth>=65.22.1,<65.23.0",
+    "django-allauth>=65.22.1,<65.24.0",
     "django-ninja>=1.8.0,<1.9.0",
     "django-tasks-db>=0.13.0,<0.13.1",
     "gunicorn>=27.0.1,<27.1.0",
