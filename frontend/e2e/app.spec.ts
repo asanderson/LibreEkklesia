@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 import { sourceUrl } from "../src/source-url";
-import { describeViolations, runAxe, WIDTHS } from "./support";
+import { afterNextRender, describeViolations, runAxe, WIDTHS } from "./support";
 
 // The browser app's own behaviour: views no link reaches, states a crawl can't see, and focus
 // and scrolling on navigation.
@@ -48,8 +48,8 @@ test("activating the link to the current page leaves focus on that link", async 
   const home = page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Home" });
   await home.focus();
   await page.keyboard.press("Enter");
-  // A focus move would come straight after the navigation; give it time to show.
-  await page.waitForTimeout(300);
+  // The router would move focus in the update right after the navigation.
+  await afterNextRender(page);
   await expect(home).toBeFocused();
 });
 

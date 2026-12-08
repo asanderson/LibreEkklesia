@@ -27,27 +27,43 @@ export interface Crawl {
   pages: string[];
   /** Other same-origin files those pages link to, such as plain-text notices. */
   files: string[];
-  /** Entry points that serve nothing yet, with their status. */
-  emptyEntryPoints: string[];
-  /** Same-origin links that answer with an error, and the page that holds each one. */
-  brokenLinks: string[];
+  /** Entry points with no page yet: they answer 404, as the public site's root does until D1-09. */
+  entryPointsWithoutPages: string[];
+  /** Addresses that answer with an error, apart from those entry points, and where each was. */
+  errors: string[];
 }
 
 /**
- * Finds every page: starts at the entry points, follows each same-origin link the pages show
- * once their scripts have run, and stops after `limit` addresses.
+ * Finds every page: starts at the entry points, follows each same-origin link and redirect the
+ * pages show once their scripts have run, and stops after `limit` addresses. A HEAD request
+ * classifies each address first, so large files such as recordings are never downloaded.
  */
 export async function crawl(page: Page, baseURL: string, limit = 200): Promise<Crawl> {
   const origin = new URL(baseURL).origin;
   const queue = [...ENTRY_POINTS, ...UNLINKED_PAGES].map((path) => ({ path, from: "" }));
   const seen = new Set(queue.map((item) => item.path));
-  const found: Crawl = { pages: [], files: [], emptyEntryPoints: [], brokenLinks: [] };
+  const found: Crawl = { pages: [], files: [], entryPointsWithoutPages: [], errors: [] };
+  const follow = (link: string, from: string): void => {
+    const url = new URL(link, origin);
+    const path = url.pathname + url.search;
+    if (url.origin !== origin || seen.has(path)) return;
+    if (seen.size >= limit) {
+      throw new Error(`The crawl passed ${limit} addresses; raise the limit.`);
+    }
+    seen.add(path);
+    queue.push({ path, from });
+  };
   for (let item = queue.shift(); item; item = queue.shift()) {
-    const response = await page.request.get(item.path);
+    const response = await page.request.head(item.path, { maxRedirects: 0 });
     const status = response.status();
+    const location = response.headers()["location"];
+    if (status >= 300 && status < 400 && location) {
+      follow(location, item.path);
+      continue;
+    }
     if (status >= 400) {
-      if (item.from) found.brokenLinks.push(`${item.path} (${status}) on ${item.from}`);
-      else found.emptyEntryPoints.push(`${item.path} (${status})`);
+      if (!item.from && status === 404) found.entryPointsWithoutPages.push(item.path);
+      else found.errors.push(`${item.path} (${status})${item.from ? ` on ${item.from}` : ""}`);
       continue;
     }
     if (!(response.headers()["content-type"] ?? "").startsWith("text/html")) {
@@ -60,16 +76,19 @@ export async function crawl(page: Page, baseURL: string, limit = 200): Promise<C
     const links = await page
       .locator("a[href]")
       .evaluateAll((anchors) => anchors.map((anchor) => (anchor as HTMLAnchorElement).href));
-    for (const link of links) {
-      const url = new URL(link);
-      const path = url.pathname + url.search;
-      if (url.origin !== origin || seen.has(path)) continue;
-      if (seen.size >= limit) throw new Error(`The crawl passed ${limit} addresses; raise the limit.`);
-      seen.add(path);
-      queue.push({ path, from: item.path });
-    }
+    for (const link of links) follow(link, item.path);
   }
   return found;
+}
+
+/** Lets a step finish that the page started on the last event: two frames, so after any render. */
+export async function afterNextRender(page: Page): Promise<void> {
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      }),
+  );
 }
 
 /** Waits until a page has loaded and its scripts have finished fetching. */
@@ -101,7 +120,7 @@ export function describeViolations(results: axeCore.AxeResults): string[] {
   );
 }
 
-/** Every rule axe looked at, whether it passed, failed, did not apply or needs a person to check. */
+/** Every rule axe looked at: passed, failed, not applicable or left for a person to check. */
 export function rulesRun(results: axeCore.AxeResults): Set<string> {
   return new Set(
     [results.passes, results.violations, results.inapplicable, results.incomplete]
@@ -168,7 +187,9 @@ export async function expectSkipLink(page: Page, label: string): Promise<void> {
     const box = element.getBoundingClientRect();
     return { target: element.hash, shown: box.width > 0 && box.height > 0 && box.top >= 0 };
   });
-  expect.soft(first?.target, `${label}: the first Tab stop links to the main content`).toBe("#main");
+  expect
+    .soft(first?.target, `${label}: the first Tab stop links to the main content`)
+    .toBe("#main");
   expect.soft(first?.shown, `${label}: the skip link shows when it has focus`).toBe(true);
   await page.keyboard.press("Enter");
   await page
