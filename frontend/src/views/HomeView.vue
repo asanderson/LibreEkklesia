@@ -20,6 +20,8 @@ onMounted(async () => {
 <template>
   <h1>{{ t("home.title") }}</h1>
   <p>{{ t("home.intro") }}</p>
+  <!-- Planted accessibility error (P0-11 proof): a text field with no label. Reverted next. -->
+  <input type="text">
   <p role="status">
     {{ t(`home.api.${status}`) }}
   </p>
