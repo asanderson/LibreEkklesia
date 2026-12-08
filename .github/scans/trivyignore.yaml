@@ -6,4 +6,29 @@
 #   - id: CVE-2026-12345
 #     statement: Why it does not apply, or what it waits for.
 #     expired_at: 2026-12-31
-vulnerabilities: []
+vulnerabilities:
+  # OpenSSL's QUIC code: Python doesn't use it, and Caddy terminates TLS and QUIC in Go. The fix,
+  # OpenSSL 3.5.10, isn't in the newest python:3.13.18-slim-trixie (24 November) or
+  # caddy:2.11.9-alpine (5 November) image yet.
+  - id: CVE-2026-107494
+    statement: OpenSSL QUIC, unused here; waits for base images with OpenSSL 3.5.10
+    expired_at: 2026-12-31
+  - id: CVE-2026-124709
+    statement: OpenSSL QUIC, unused here; waits for base images with OpenSSL 3.5.10
+    expired_at: 2026-12-31
+  # zstd's library comes with Debian; nothing in the app calls it. The fix (Debian's
+  # 1.5.7+dfsg-1+deb13u1) isn't in any python:3.13.18-slim-trixie image yet.
+  - id: CVE-2026-124851
+    statement: Debian's libzstd, unused by the app; waits for a Python image with the fix
+    expired_at: 2026-12-31
+  # BusyBox is the Caddy image's shell, which Caddy doesn't use. The fix (Alpine's 1.37.0-r32)
+  # isn't in any caddy:2.11.9-alpine image yet.
+  - id: CVE-2026-140044
+    statement: BusyBox in the Caddy image, unused by Caddy; waits for a Caddy image with the fix
+    expired_at: 2026-12-31
+  # golang.org/x/net 0.60.0 in Caddy's binary. The advisory is in its html package, which Caddy
+  # 2.11.9's own code doesn't import. The fix, x/net 0.62.0, isn't in a Caddy release yet; 2.11.9
+  # is the newest.
+  - id: CVE-2026-78661
+    statement: x/net/html, not imported by Caddy's code; waits for a Caddy release with x/net 0.62.0
+    expired_at: 2026-12-31

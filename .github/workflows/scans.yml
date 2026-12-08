@@ -78,6 +78,11 @@ jobs:
     name: ZAP baseline
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # ZAP runs on Java, which sends no server name (SNI) for a host without a dot, such as
+      # localhost, and Caddy then has no certificate to offer. So this bundle answers to a dotted
+      # local name, which Caddy still certifies from its own local authority.
+      SITE: libreekklesia.localhost
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,7 +92,7 @@ jobs:
       - name: Write a throwaway .env
         run: |
           {
-            echo "LIBREEKKLESIA_HOST=localhost"
+            echo "LIBREEKKLESIA_HOST=$SITE"
             echo "DJANGO_SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(50))')"
           } > .env
 
@@ -95,7 +100,8 @@ jobs:
         run: |
           docker compose up --build --detach --wait
           for _ in $(seq 60); do
-            curl --silent --fail --insecure https://localhost/api/health && exit 0
+            curl --silent --fail --insecure --resolve "$SITE:443:127.0.0.1" \
+              "https://$SITE/api/health" && exit 0
             sleep 2
           done
           exit 1
@@ -112,14 +118,16 @@ jobs:
       # every response is checked without attacking anything.
       - name: Scan the browser app
         run: >-
-          docker run --rm --network host --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" "$ZAP_IMAGE"
-          zap-baseline.py -t https://localhost/app/ -j -c zap-rules.tsv -s -r app.html
+          docker run --rm --network host --add-host "$SITE:127.0.0.1"
+          --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" "$ZAP_IMAGE"
+          zap-baseline.py -t "https://$SITE/app/" -j -c zap-rules.tsv -s -r app.html
 
       - name: Scan the API
         if: ${{ !cancelled() }}
         run: >-
-          docker run --rm --network host --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" "$ZAP_IMAGE"
-          zap-baseline.py -t https://localhost/api/health -c zap-rules.tsv -s -r api.html
+          docker run --rm --network host --add-host "$SITE:127.0.0.1"
+          --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" "$ZAP_IMAGE"
+          zap-baseline.py -t "https://$SITE/api/health" -c zap-rules.tsv -s -r api.html
 
       - name: Show the logs
         if: failure()
