@@ -120,14 +120,14 @@ jobs:
         run: >-
           docker run --rm --network host --add-host "$SITE:127.0.0.1"
           --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" "$ZAP_IMAGE"
-          zap-baseline.py -t "https://$SITE/app/" -j -c zap-rules.tsv -s -r app.html
+          zap-baseline.py -t "https://$SITE/app/" -j -c zap-rules.tsv -r app.html
 
       - name: Scan the API
         if: ${{ !cancelled() }}
         run: >-
           docker run --rm --network host --add-host "$SITE:127.0.0.1"
           --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" "$ZAP_IMAGE"
-          zap-baseline.py -t "https://$SITE/api/health" -c zap-rules.tsv -s -r api.html
+          zap-baseline.py -t "https://$SITE/api/health" -c zap-rules.tsv -r api.html
 
       - name: Show the logs
         if: failure()
