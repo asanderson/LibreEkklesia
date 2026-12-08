@@ -1,4 +1,4 @@
-"""Check that versions pinned in more than one place agree.
+"""Check that versions pinned in more than one place agree, and that images are pinned.
 
 - uv: the web image and CI install the version in deploy/requirements-uv.txt from hashes;
   backend/pyproject.toml sets the lowest version any uv run accepts (required-version).
@@ -7,6 +7,9 @@
   workflows set up the same version.
 - Python: the web image's Python has the minor version that backend/.python-version gives CI
   and development.
+- Images: every FROM line in deploy/*.Dockerfile and .github/scans/scanners.Dockerfile names a
+  tag and a sha256 digest, apart from a build stage named earlier, so neither the deploy images
+  nor the CI scanners can change under a tag.
 
 The Checks workflow runs this. Exit 1 when any pair disagrees.
 """
@@ -66,10 +69,40 @@ def python_problem(dockerfile: str, python_version: str) -> str | None:
     return None
 
 
+# A registry path, a tag, and a sha256 digest: the tag for Dependabot and readers, the digest
+# for what runs.
+DIGEST_PIN = re.compile(r"[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}")
+FROM_LINE = re.compile(
+    r"\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?\s*$", re.IGNORECASE
+)
+
+
+def digest_problem(dockerfiles: dict[str, str]) -> str | None:
+    for name, text in sorted(dockerfiles.items()):
+        stages: set[str] = set()
+        for line in text.splitlines():
+            match = FROM_LINE.match(line)
+            if match is None:
+                continue
+            image, stage = match.group(1), match.group(2)
+            if image.lower() not in stages and DIGEST_PIN.fullmatch(image) is None:
+                return f"Images: {name} uses {image}, which lacks a tag and a sha256 digest."
+            if stage:
+                stages.add(stage.lower())
+    return None
+
+
 def main() -> int:
     workflows = {
         str(path.relative_to(ROOT)): path.read_text()
         for path in (ROOT / ".github" / "workflows").glob("*.yml")
+    }
+    dockerfiles = {
+        str(path.relative_to(ROOT)): path.read_text()
+        for path in [
+            *(ROOT / "deploy").glob("*.Dockerfile"),
+            ROOT / ".github" / "scans" / "scanners.Dockerfile",
+        ]
     }
     problems = [
         problem
@@ -83,13 +116,17 @@ def main() -> int:
                 (ROOT / "deploy" / "web.Dockerfile").read_text(),
                 (ROOT / "backend" / ".python-version").read_text(),
             ),
+            digest_problem(dockerfiles),
         )
         if problem
     ]
     for problem in problems:
         print(problem)
     if not problems:
-        print("uv, Node and Python versions agree across the images, CI and the project.")
+        print(
+            "uv, Node and Python versions agree across the images, CI and the project, "
+            "and every image is pinned by digest."
+        )
     return 1 if problems else 0
 
 

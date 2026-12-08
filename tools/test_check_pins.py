@@ -56,3 +56,29 @@ class PythonTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DigestTest(unittest.TestCase):
+    DIGEST = "sha256:" + "0" * 64
+
+    def test_pinned_images_and_earlier_stages_pass(self) -> None:
+        text = (
+            f"FROM python:3.13.18-slim-trixie@{self.DIGEST} AS base\n"
+            "FROM base AS build\n"
+            f"FROM --platform=linux/amd64 ghcr.io/aquasecurity/trivy:0.76.2@{self.DIGEST}\n"
+        )
+        self.assertIsNone(check_pins.digest_problem({"a.Dockerfile": text}))
+
+    def test_a_tag_without_a_digest_fails(self) -> None:
+        problem = check_pins.digest_problem(
+            {"a.Dockerfile": "FROM ghcr.io/zaproxy/zaproxy:2.17.1 AS zap\n"}
+        )
+        self.assertIn("a.Dockerfile uses ghcr.io/zaproxy/zaproxy:2.17.1", problem or "")
+
+    def test_a_digest_without_a_tag_fails(self) -> None:
+        problem = check_pins.digest_problem({"a.Dockerfile": f"FROM caddy@{self.DIGEST}\n"})
+        self.assertIn("lacks a tag and a sha256 digest", problem or "")
+
+    def test_a_stage_named_only_later_is_an_image(self) -> None:
+        text = f"FROM build AS test\nFROM python:3.13.18-slim@{self.DIGEST} AS build\n"
+        self.assertIn("uses build", check_pins.digest_problem({"a.Dockerfile": text}) or "")
