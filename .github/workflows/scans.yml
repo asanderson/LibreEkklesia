@@ -1,0 +1,258 @@
+# The scans of docs/stack-decisions.md, section 10, apart from CodeQL (codeql.yml): the page
+# checks (Playwright with axe on every page), the ZAP baseline against the running bundle and the
+# image scan. Task P0-11.
+name: Scans
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Weekly, so new advisories and expiring trivyignore.yaml entries show up without a change.
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A pull request's newer push replaces its older run. Each commit on main, and each scheduled
+  # run, has its own group, so every one of them gets a run.
+  group: scans-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  page-checks:
+    name: Page checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Write a throwaway .env
+        run: |
+          {
+            echo "LIBREEKKLESIA_HOST=localhost"
+            echo "DJANGO_SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          } > .env
+
+      - name: Start the bundle
+        run: |
+          docker compose up --build --detach --wait
+          for _ in $(seq 60); do
+            curl --silent --fail --insecure https://localhost/api/health && exit 0
+            sleep 2
+          done
+          exit 1
+
+      - name: Set up Node (the version the Caddy image builds with)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.5
+          package-manager-cache: false
+
+      - name: Install pnpm (the release and hash in package.json)
+        run: corepack enable
+
+      - name: Install the browser app from pnpm-lock.yaml
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Check every page (Playwright with axe, in the runner's Chrome)
+        working-directory: frontend
+        env:
+          E2E_BASE_URL: https://localhost
+        run: pnpm run e2e
+
+      - name: Show the logs
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop the bundle
+        if: always()
+        run: docker compose down --volumes
+
+  zap-baseline:
+    name: ZAP baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # ZAP runs on Java, which sends no server name (SNI) for a host without a dot, such as
+      # localhost, and Caddy then has no certificate to offer. So this bundle answers to a dotted
+      # local name, which Caddy still certifies from its own local authority.
+      SITE: libreekklesia.localhost
+      # ZAP's beta passive rules, which the stable image leaves out and the baseline would
+      # otherwise fetch from ZAP's live add-on feed. Version and hash as that feed lists them for
+      # ZAP 2.17 (zaproxy/zap-admin, ZapVersions-2.17.xml); update both by hand.
+      PSCAN_BETA_VERSION: "50"
+      PSCAN_BETA_SHA256: a979f7cd5d8be10e0338b417e006ec1e2f6ec79101010d570ddb5199892e921b
+      # Rules only that add-on provides. ZAP skips an add-on whose requirements aren't met without
+      # failing, so each scan must list all of them.
+      PSCAN_BETA_RULES: "10026 10049 10063 10099 10110 90004"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Write a throwaway .env
+        run: |
+          {
+            echo "LIBREEKKLESIA_HOST=$SITE"
+            echo "DJANGO_SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          } > .env
+
+      - name: Start the bundle
+        run: |
+          docker compose up --build --detach --wait
+          for _ in $(seq 60); do
+            curl --silent --fail --insecure --resolve "$SITE:443:127.0.0.1" \
+              "https://$SITE/api/health" && exit 0
+            sleep 2
+          done
+          exit 1
+
+      # The baseline starts its browser spider at the site's root. Until publishing exists
+      # (D1-09) the root has no page, so this writes one that links to the browser app.
+      - name: Give the site's root a page that links to the browser app
+        run: |
+          docker compose exec -T web sh -c 'cat > /data/site/index.html' <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head><meta charset="utf-8"><title>LibreEkklesia</title></head>
+          <body><main><h1>LibreEkklesia</h1><p><a href="/app/">Member portal and staff admin</a></p></main></body>
+          </html>
+          HTML
+
+      - name: Prepare ZAP's working folder
+        run: |
+          image=$(sed -n 's/^FROM \(.*\) AS zap$/\1/p' .github/scans/scanners.Dockerfile)
+          if ! [[ $image =~ ^ghcr\.io/zaproxy/zaproxy:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::ZAP's image is not pinned by digest: '$image'"
+            exit 1
+          fi
+          echo "ZAP_IMAGE=$image" >> "$GITHUB_ENV"
+          addon="pscanrulesBeta-beta-$PSCAN_BETA_VERSION.zap"
+          mkdir "$RUNNER_TEMP/zap-addons"
+          curl --silent --show-error --fail --location --output "$RUNNER_TEMP/zap-addons/$addon" \
+            "https://github.com/zaproxy/zap-extensions/releases/download/pscanrulesBeta-v$PSCAN_BETA_VERSION/$addon"
+          echo "$PSCAN_BETA_SHA256  $RUNNER_TEMP/zap-addons/$addon" | sha256sum --check --strict
+          echo "PSCAN_BETA=$addon" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/zap"
+          cp .github/scans/zap-rules.tsv "$RUNNER_TEMP/zap/"
+          # ZAP runs as its own user in its container and works in this folder.
+          chmod -R a+rwX "$RUNNER_TEMP/zap"
+
+      # Passive only: ZAP spiders the site from its root, the Ajax spider follows the root's link
+      # into the browser app and runs it in Firefox, and every response is checked without
+      # attacking anything. ZAP reaches Caddy's published port through the host gateway. With
+      # -silent, zap-baseline.py skips the run that would update ZAP's add-ons from its live feed,
+      # so the rules are the pinned image's plus the hash-checked beta rules. (ZAP still has
+      # network access; -silent doesn't take that away.)
+      - name: Scan the browser app
+        run: |
+          set -o pipefail
+          docker run --rm --add-host "$SITE:host-gateway" \
+            --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" \
+            --volume "$RUNNER_TEMP/zap-addons/$PSCAN_BETA:/zap/plugin/$PSCAN_BETA:ro" "$ZAP_IMAGE" \
+            zap-baseline.py -t "https://$SITE/app/" -j -c zap-rules.tsv -z "-silent" \
+            | tee "$RUNNER_TEMP/zap-app.txt"
+          for id in $PSCAN_BETA_RULES; do
+            grep -q "\[$id\]" "$RUNNER_TEMP/zap-app.txt" \
+              || { echo "::error::ZAP's beta rule $id didn't run"; exit 1; }
+          done
+
+      - name: Scan the API
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          docker run --rm --add-host "$SITE:host-gateway" \
+            --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" \
+            --volume "$RUNNER_TEMP/zap-addons/$PSCAN_BETA:/zap/plugin/$PSCAN_BETA:ro" "$ZAP_IMAGE" \
+            zap-baseline.py -t "https://$SITE/api/health" -c zap-rules.tsv -z "-silent" \
+            | tee "$RUNNER_TEMP/zap-api.txt"
+          for id in $PSCAN_BETA_RULES; do
+            grep -q "\[$id\]" "$RUNNER_TEMP/zap-api.txt" \
+              || { echo "::error::ZAP's beta rule $id didn't run"; exit 1; }
+          done
+
+      - name: Show the logs
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop the bundle
+        if: always()
+        run: docker compose down --volumes
+
+  image-scan:
+    name: Image scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Write a throwaway .env
+        run: |
+          {
+            echo "LIBREEKKLESIA_HOST=localhost"
+            echo "DJANGO_SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          } > .env
+
+      - name: Build the web and Caddy images and save them to files
+        run: |
+          docker compose build web caddy
+          docker save --output "$RUNNER_TEMP/web.tar" libreekklesia-web:dev
+          docker save --output "$RUNNER_TEMP/caddy.tar" libreekklesia-caddy:dev
+          # Trivy runs as root without capabilities, so it reads files the runner's user owns
+          # only through their read permission for others.
+          chmod a+r "$RUNNER_TEMP/web.tar" "$RUNNER_TEMP/caddy.tar"
+
+      - name: Install cosign (the release binary, checked against its hash)
+        run: |
+          curl --silent --show-error --fail --location --output "$RUNNER_TEMP/cosign" \
+            https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  $RUNNER_TEMP/cosign" \
+            | sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/cosign"
+
+      # The signature must come from Trivy's release workflow, run in Trivy's own repository for
+      # the pinned version's tag. The workflow can be called from any repository, so the caller's
+      # repository and ref are checked too, not only the workflow's identity.
+      - name: Check that Trivy's release workflow signed the pinned image
+        run: |
+          image=$(sed -n 's/^FROM \(.*\) AS trivy$/\1/p' .github/scans/scanners.Dockerfile)
+          if ! [[ $image =~ ^(ghcr\.io/aquasecurity/trivy):([0-9]+\.[0-9]+\.[0-9]+)@(sha256:[0-9a-f]{64})$ ]]; then
+            echo "::error::Trivy's image is not pinned by version and digest: '$image'"
+            exit 1
+          fi
+          "$RUNNER_TEMP/cosign" verify "${BASH_REMATCH[1]}@${BASH_REMATCH[3]}" \
+            --certificate-identity "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/v${BASH_REMATCH[2]}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-github-workflow-trigger push \
+            --certificate-github-workflow-repository aquasecurity/trivy \
+            --certificate-github-workflow-ref "refs/tags/v${BASH_REMATCH[2]}" > /dev/null
+          echo "TRIVY_IMAGE=$image" >> "$GITHUB_ENV"
+
+      # Fails on HIGH or CRITICAL advisories that have a fixed release, apart from the entries in
+      # trivyignore.yaml. Trivy reads the saved images, so it gets no access to Docker itself.
+      - name: Scan the web and Caddy images
+        run: |
+          status=0
+          for name in web caddy; do
+            docker run --rm --cap-drop ALL --security-opt no-new-privileges:true \
+              --volume "$RUNNER_TEMP/$name.tar:/scan/image.tar:ro" \
+              --volume "$PWD/.github/scans/trivyignore.yaml:/scan/trivyignore.yaml:ro" \
+              --volume trivy-cache:/root/.cache \
+              "$TRIVY_IMAGE" image --input /scan/image.tar --scanners vuln \
+              --severity HIGH,CRITICAL --ignore-unfixed --ignorefile /scan/trivyignore.yaml \
+              --exit-code 1 --no-progress --skip-version-check || status=1
+          done
+          exit "$status"

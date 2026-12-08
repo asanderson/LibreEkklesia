@@ -126,7 +126,7 @@ flowchart LR
   Restore the latest backup into a scratch copy, check it, and report the result in the admin.
   *Done when:* the restore test passes from the admin and its result is logged.
 - **D1-05 Roles and staff accounts** · M · `SEC-01`, `SEC-10`, `WEB-11` · after D1-01
-  Preset roles, including the simple editor. Staff are invited, the admin approves each new account, and a second factor is enforced at first sign-in.
+  Preset roles, including the simple editor. Staff are invited, the admin approves each new account, and a second factor is enforced at first sign-in. P0-11's page checks crawl signed out; this task adds a signed-in crawl for each preset role, so every staff page meets the axe gate.
   *Done when:* an invited editor can sign in only after approval and second-factor setup, and sees only editor functions.
 - **D1-06 Audit trail** · M · `SEC-09` · after D1-05
   Sign-ins, approvals, settings and content changes, kept append-only, with an admin view and export.
@@ -143,7 +143,7 @@ flowchart LR
   Fixed church page types and a default accessible theme. Trix for rich text, cleaned on the server against the allowlist. Alt text required on every image.
   *Done when:* an editor builds every page type, an image without alt text cannot be published, and script injected through the editor is stripped.
 - **D1-09 Publishing to static HTML** · M · after D1-08
-  Django templates write static pages at publish time. A theme is a template set plus a stylesheet. A scheduled job regenerates time-dependent pages. The content security policy allows only the site's own origin. Publishing writes regular files only: Caddy follows symbolic links, and inside its container `/data` holds its TLS keys (P0-09 review).
+  Django templates write static pages at publish time. A theme is a template set plus a stylesheet. A scheduled job regenerates time-dependent pages. The content security policy allows only the site's own origin. Publishing writes regular files only: Caddy follows symbolic links, and inside its container `/data` holds its TLS keys (P0-09 review). P0-11's page checks crawl from `/`, but the CI bundle publishes nothing, so `/` answers 404 and they skip it. This task makes the CI bundle publish sample pages and makes the page checks require a page at `/`.
   *Done when:* publishing writes the files Caddy serves, and pages pass axe with no third-party requests.
 - **D1-10 Version history and restore** · S · `WEB-07` · after D1-08
   *Done when:* an editor restores an earlier version and the site republishes it.
@@ -263,7 +263,7 @@ flowchart LR
 ### Portal
 
 - **D2-11 Member sign-in by emailed code** · M · `POR-11`, `SEC-10`
-  The admin approves new member accounts. Sessions are same-origin cookies, as decided.
+  The admin approves new member accounts. Sessions are same-origin cookies, as decided. The page checks also crawl signed in as a member (see D1-05).
   *Done when:* a member signs in with a code, and codes expire and cannot be reused.
 - **D2-12 Profile and household in the portal** · M · `POR-01`, `PPL-15` · after D2-11
   *Done when:* a member's edit waits for staff approval before it changes the record.
@@ -388,3 +388,4 @@ Each item needs an owner decision at phase start before any work begins.
 - 25 November 2026: first draft, written from the signed-off scope and stack decisions.
 - 28 November 2026: reading 9 added with P0-08: the browser app lives under `/app/`.
 - 28 November 2026: notes from the P0-09 review added to P0-14, D1-09 and D1-24.
+- 7 December 2026: notes from P0-11 added to D1-05, D1-09 and D2-11: the page checks crawl signed out, from `/` and `/app/`.

@@ -19,7 +19,10 @@ COPY backend/pyproject.toml backend/uv.lock ./
 RUN uv sync --locked --no-dev
 
 FROM base AS runtime
-RUN groupadd --system --gid 10001 app \
+# pip comes with the Python image but never runs in this one, and the packages it bundles carry
+# advisories of their own (P0-11's image scan), so it goes.
+RUN python -m pip uninstall --yes --root-user-action=ignore pip \
+    && groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid app --home-dir /app --no-create-home \
         --shell /usr/sbin/nologin app \
     && mkdir -p /data/media /data/site \

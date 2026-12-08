@@ -9,6 +9,10 @@ __pycache__/
 # Node
 node_modules/
 
+# Page check output (Playwright)
+test-results/
+playwright-report/
+
 # Build output (shipped in release images, not committed)
 dist/
 

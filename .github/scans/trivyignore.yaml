@@ -1,0 +1,60 @@
+# Advisories the image scan sets aside (docs/stack-decisions.md, section 2). The scan already
+# skips advisories with no fixed release (--ignore-unfixed; owner, 8 December 2026). An entry here
+# is for a fix that exists upstream but isn't in any image or release we can pin yet. Each one names
+# the advisory and the packages it is set aside for, says why, and ends on a date: from
+# expired_at on, Trivy reports it again.
+#
+#   - id: CVE-2026-12345
+#     purls: [pkg:deb/debian/example]
+#     statement: Why it does not apply, or what it waits for.
+#     expired_at: 2026-12-31
+vulnerabilities:
+  # OpenSSL's QUIC code: Python doesn't use it, and Caddy terminates TLS and QUIC in Go. The fix,
+  # OpenSSL 3.5.10, isn't in the newest python:3.13.18-slim-trixie image (24 November, pinned) or
+  # the newest caddy:2.11.9-alpine image (the one pinned) yet.
+  - id: CVE-2026-107494
+    purls:
+      - pkg:deb/debian/libssl3t64
+      - pkg:deb/debian/openssl
+      - pkg:deb/debian/openssl-provider-legacy
+      - pkg:apk/alpine/libcrypto3
+      - pkg:apk/alpine/libssl3
+    statement: OpenSSL QUIC, unused here; waits for base images with OpenSSL 3.5.10
+    expired_at: 2026-12-31
+  - id: CVE-2026-124709
+    purls:
+      - pkg:deb/debian/libssl3t64
+      - pkg:deb/debian/openssl
+      - pkg:deb/debian/openssl-provider-legacy
+      - pkg:apk/alpine/libcrypto3
+      - pkg:apk/alpine/libssl3
+    statement: OpenSSL QUIC, unused here; waits for base images with OpenSSL 3.5.10
+    expired_at: 2026-12-31
+  # zstd's library comes with Debian; nothing in the app calls it. The fix (Debian's
+  # 1.5.7+dfsg-1+deb13u1) isn't in any python:3.13.18-slim-trixie image yet.
+  - id: CVE-2026-124851
+    purls:
+      - pkg:deb/debian/libzstd1
+    statement: Debian's libzstd, unused by the app; waits for a Python image with the fix
+    expired_at: 2026-12-31
+  # BusyBox's HTTP daemon (the advisory is about its document root). The Caddy image carries
+  # BusyBox as its shell and small tools and never runs that daemon. The fix (Alpine's 1.37.0-r32)
+  # isn't in any caddy:2.11.9-alpine image yet.
+  - id: CVE-2026-140044
+    purls:
+      - pkg:apk/alpine/busybox
+      - pkg:apk/alpine/busybox-binsh
+      - pkg:apk/alpine/ssl_client
+    statement: BusyBox's HTTP daemon, never run in the Caddy image; waits for a Caddy image with the fix
+    expired_at: 2026-12-31
+  # golang.org/x/net 0.60.0 in Caddy's binary. The advisory is a denial of service when its html
+  # package parses crafted HTML. Here Caddy only serves files and forwards API calls, and neither
+  # parses HTML (no templates). The fix, x/net 0.62.0, isn't in a Caddy release yet: 2.11.9 is
+  # the newest.
+  - id: CVE-2026-78661
+    paths:
+      - usr/bin/caddy
+    purls:
+      - pkg:golang/golang.org/x/net
+    statement: x/net/html in Caddy's binary, unused by this Caddyfile; waits for a Caddy release with x/net 0.62.0
+    expired_at: 2026-12-31
