@@ -1,0 +1,55 @@
+# Static analysis of the Python and JavaScript/TypeScript code with CodeQL (docs/stack-decisions.md,
+# section 10). Task P0-11.
+name: CodeQL
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Weekly, so new queries also run over code that hasn't changed.
+    - cron: "29 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A pull request's newer push replaces its older run. Each commit on main, and each scheduled
+  # run, has its own group, so every one of them gets a run.
+  group: codeql-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The one exception to read-only tokens (owner, 7 December 2026): CodeQL uploads its findings
+    # to the repository's code scanning alerts. Nothing else in this job runs project code.
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript-typescript]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          # Both languages are analyzed from source; nothing is built or installed.
+          build-mode: none
+          # Security comes first (docs/scope-decisions.md, section 1), so the wider query set.
+          queries: security-extended
+
+      - name: Analyze and upload the findings
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:${{ matrix.language }}

@@ -1,0 +1,114 @@
+# The scans of docs/stack-decisions.md, section 10, apart from CodeQL (codeql.yml): the page
+# checks (Playwright with axe on every page), the ZAP baseline against the running bundle and the
+# image scan. Task P0-11.
+name: Scans
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A pull request's newer push replaces its older run. Each commit on main has its own group,
+  # so every one of them gets a run.
+  group: scans-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  page-checks:
+    name: Page checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Write a throwaway .env
+        run: |
+          {
+            echo "LIBREEKKLESIA_HOST=localhost"
+            echo "DJANGO_SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          } > .env
+
+      - name: Start the bundle
+        run: |
+          docker compose up --build --detach --wait
+          for _ in $(seq 60); do
+            curl --silent --fail --insecure https://localhost/api/health && exit 0
+            sleep 2
+          done
+          exit 1
+
+      - name: Set up Node (the version the Caddy image builds with)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.5
+          package-manager-cache: false
+
+      - name: Install pnpm (the release and hash in package.json)
+        run: corepack enable
+
+      - name: Install the browser app from pnpm-lock.yaml
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+
+      - name: Check every page (Playwright with axe, in the runner's Chrome)
+        working-directory: frontend
+        env:
+          E2E_BASE_URL: https://localhost
+        run: pnpm run e2e
+
+      - name: Show the logs
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop the bundle
+        if: always()
+        run: docker compose down --volumes
+
+  # Temporary: finds the digests to pin for the scanners and checks Trivy's signature.
+  resolve-pins:
+    name: Resolve scanner pins
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Image digests and creation dates
+        run: |
+          for image in ghcr.io/aquasecurity/trivy:0.76.2 docker.io/aquasec/trivy:0.76.2 \
+              ghcr.io/zaproxy/zaproxy:2.17.1 docker.io/zaproxy/zap-stable:2.17.1 \
+              ghcr.io/zaproxy/zaproxy:stable; do
+            echo "== $image"
+            docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' \
+              | python3 -c 'import json,sys; m=json.load(sys.stdin); print("digest", m["digest"], m["mediaType"]); [print(" ", x["digest"], x.get("platform")) for x in m.get("manifests", [])]' || true
+            docker buildx imagetools inspect "$image" --format '{{json .Image}}' \
+              | python3 -c 'import json,sys; i=json.load(sys.stdin); i=i.get("linux/amd64", i); print("created", i.get("created")); print("labels", {k: v for k, v in (i.get("config", {}).get("Labels") or {}).items() if "version" in k or "created" in k or "revision" in k})' || true
+          done
+
+      - name: cosign release binary
+        run: |
+          base=https://github.com/sigstore/cosign/releases/download/v3.1.6
+          curl --silent --show-error --fail --location -o cosign "$base/cosign-linux-amd64"
+          curl --silent --show-error --fail --location -o checksums.txt "$base/cosign_checksums.txt"
+          sha256sum cosign
+          grep ' cosign-linux-amd64$' checksums.txt
+          chmod +x cosign
+          ./cosign version
+
+      - name: Trivy's signature
+        run: |
+          for repo in ghcr.io/aquasecurity/trivy docker.io/aquasec/trivy; do
+            digest=$(docker buildx imagetools inspect "$repo:0.76.2" --format '{{json .Manifest}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["digest"])')
+            echo "== $repo@$digest"
+            ./cosign verify "$repo@$digest" \
+              --certificate-identity-regexp '^https://github\.com/aquasecurity/trivy/\.github/workflows/.+$' \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --output json | python3 -c 'import json,sys; [print(s.get("optional", {})) for s in json.load(sys.stdin)]' || true
+          done
