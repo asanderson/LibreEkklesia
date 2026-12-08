@@ -34,6 +34,9 @@ updates:
         versions: [">=6.0.0"]
       - dependency-name: vue-router
         versions: [">=5.0.0"]
+      # Node's types follow the Node line the app builds with (22).
+      - dependency-name: "@types/node"
+        versions: [">=23.0.0"]
 
   - package-ecosystem: docker
     directory: /deploy
