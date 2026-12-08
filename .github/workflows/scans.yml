@@ -91,6 +91,9 @@ jobs:
       # ZAP 2.17 (zaproxy/zap-admin, ZapVersions-2.17.xml); update both by hand.
       PSCAN_BETA_VERSION: "50"
       PSCAN_BETA_SHA256: a979f7cd5d8be10e0338b417e006ec1e2f6ec79101010d570ddb5199892e921b
+      # Rules only that add-on provides. ZAP skips an add-on whose requirements aren't met without
+      # failing, so each scan must list all of them.
+      PSCAN_BETA_RULES: "10026 10049 10063 10099 10110 90004"
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -114,10 +117,22 @@ jobs:
           done
           exit 1
 
+      # The baseline starts its browser spider at the site's root. Until publishing exists
+      # (D1-09) the root has no page, so this writes one that links to the browser app.
+      - name: Give the site's root a page that links to the browser app
+        run: |
+          docker compose exec -T web sh -c 'cat > /data/site/index.html' <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head><meta charset="utf-8"><title>LibreEkklesia</title></head>
+          <body><main><h1>LibreEkklesia</h1><p><a href="/app/">Member portal and staff admin</a></p></main></body>
+          </html>
+          HTML
+
       - name: Prepare ZAP's working folder
         run: |
           image=$(sed -n 's/^FROM \(.*\) AS zap$/\1/p' .github/scans/scanners.Dockerfile)
-          if ! [[ $image =~ ^[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$ ]]; then
+          if ! [[ $image =~ ^ghcr\.io/zaproxy/zaproxy:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]]; then
             echo "::error::ZAP's image is not pinned by digest: '$image'"
             exit 1
           fi
@@ -129,28 +144,42 @@ jobs:
           echo "$PSCAN_BETA_SHA256  $RUNNER_TEMP/zap-addons/$addon" | sha256sum --check --strict
           echo "PSCAN_BETA=$addon" >> "$GITHUB_ENV"
           mkdir "$RUNNER_TEMP/zap"
-          cp .github/scans/zap-rules.tsv .github/scans/zap-api-rules.tsv "$RUNNER_TEMP/zap/"
+          cp .github/scans/zap-rules.tsv "$RUNNER_TEMP/zap/"
           # ZAP runs as its own user in its container and works in this folder.
           chmod -R a+rwX "$RUNNER_TEMP/zap"
 
-      # Passive only: ZAP spiders the site, the Ajax spider runs the browser app in Firefox, and
-      # every response is checked without attacking anything. ZAP reaches Caddy's published port
-      # through the host gateway. -silent keeps ZAP from updating its add-ons or calling home, so
-      # the scan rules are the pinned image's plus the hash-checked beta rules.
+      # Passive only: ZAP spiders the site from its root, the Ajax spider follows the root's link
+      # into the browser app and runs it in Firefox, and every response is checked without
+      # attacking anything. ZAP reaches Caddy's published port through the host gateway. With
+      # -silent, zap-baseline.py skips the run that would update ZAP's add-ons from its live feed,
+      # so the rules are the pinned image's plus the hash-checked beta rules. (ZAP still has
+      # network access; -silent doesn't take that away.)
       - name: Scan the browser app
-        run: >-
-          docker run --rm --add-host "$SITE:host-gateway"
-          --volume "$RUNNER_TEMP/zap:/zap/wrk:rw"
-          --volume "$RUNNER_TEMP/zap-addons/$PSCAN_BETA:/zap/plugin/$PSCAN_BETA:ro" "$ZAP_IMAGE"
-          zap-baseline.py -t "https://$SITE/app/" -j -c zap-rules.tsv -z "-silent"
+        run: |
+          set -o pipefail
+          docker run --rm --add-host "$SITE:host-gateway" \
+            --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" \
+            --volume "$RUNNER_TEMP/zap-addons/$PSCAN_BETA:/zap/plugin/$PSCAN_BETA:ro" "$ZAP_IMAGE" \
+            zap-baseline.py -t "https://$SITE/app/" -j -c zap-rules.tsv -z "-silent" \
+            | tee "$RUNNER_TEMP/zap-app.txt"
+          for id in $PSCAN_BETA_RULES; do
+            grep -q "\[$id\]" "$RUNNER_TEMP/zap-app.txt" \
+              || { echo "::error::ZAP's beta rule $id didn't run"; exit 1; }
+          done
 
       - name: Scan the API
         if: ${{ !cancelled() }}
-        run: >-
-          docker run --rm --add-host "$SITE:host-gateway"
-          --volume "$RUNNER_TEMP/zap:/zap/wrk:rw"
-          --volume "$RUNNER_TEMP/zap-addons/$PSCAN_BETA:/zap/plugin/$PSCAN_BETA:ro" "$ZAP_IMAGE"
-          zap-baseline.py -t "https://$SITE/api/health" -c zap-api-rules.tsv -z "-silent"
+        run: |
+          set -o pipefail
+          docker run --rm --add-host "$SITE:host-gateway" \
+            --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" \
+            --volume "$RUNNER_TEMP/zap-addons/$PSCAN_BETA:/zap/plugin/$PSCAN_BETA:ro" "$ZAP_IMAGE" \
+            zap-baseline.py -t "https://$SITE/api/health" -c zap-rules.tsv -z "-silent" \
+            | tee "$RUNNER_TEMP/zap-api.txt"
+          for id in $PSCAN_BETA_RULES; do
+            grep -q "\[$id\]" "$RUNNER_TEMP/zap-api.txt" \
+              || { echo "::error::ZAP's beta rule $id didn't run"; exit 1; }
+          done
 
       - name: Show the logs
         if: failure()
@@ -194,7 +223,9 @@ jobs:
             | sha256sum --check --strict
           chmod +x "$RUNNER_TEMP/cosign"
 
-      # The signature must come from Trivy's release workflow, run for the pinned version's tag.
+      # The signature must come from Trivy's release workflow, run in Trivy's own repository for
+      # the pinned version's tag. The workflow can be called from any repository, so the caller's
+      # repository and ref are checked too, not only the workflow's identity.
       - name: Check that Trivy's release workflow signed the pinned image
         run: |
           image=$(sed -n 's/^FROM \(.*\) AS trivy$/\1/p' .github/scans/scanners.Dockerfile)
@@ -205,7 +236,9 @@ jobs:
           "$RUNNER_TEMP/cosign" verify "${BASH_REMATCH[1]}@${BASH_REMATCH[3]}" \
             --certificate-identity "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/v${BASH_REMATCH[2]}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            --certificate-github-workflow-trigger push > /dev/null
+            --certificate-github-workflow-trigger push \
+            --certificate-github-workflow-repository aquasecurity/trivy \
+            --certificate-github-workflow-ref "refs/tags/v${BASH_REMATCH[2]}" > /dev/null
           echo "TRIVY_IMAGE=$image" >> "$GITHUB_ENV"
 
       # Fails on HIGH or CRITICAL advisories that have a fixed release, apart from the entries in

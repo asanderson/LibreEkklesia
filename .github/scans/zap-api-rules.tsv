@@ -1,7 +1,0 @@
-# ZAP baseline rules for the API scan (docs/stack-decisions.md, section 10). Every alert fails the
-# scan unless a line here sets its rule to INFO or IGNORE. These lines stand only until #42 gives
-# API responses Cache-Control: no-store and Cross-Origin-Resource-Policy; #42 removes them.
-# Columns, separated by tabs: rule id, level, rule name, reason (ZAP prints it with the alert).
-10015	INFO	Re-examine Cache-control Directives	Until #42: API responses get Cache-Control: no-store.
-10049	INFO	Storable and Cacheable Content	Until #42: API responses get Cache-Control: no-store.
-90004	INFO	Insufficient Site Isolation Against Spectre	Until #42: API responses get Cross-Origin-Resource-Policy: same-origin.
