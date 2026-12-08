@@ -143,7 +143,7 @@ flowchart LR
   Fixed church page types and a default accessible theme. Trix for rich text, cleaned on the server against the allowlist. Alt text required on every image.
   *Done when:* an editor builds every page type, an image without alt text cannot be published, and script injected through the editor is stripped.
 - **D1-09 Publishing to static HTML** · M · after D1-08
-  Django templates write static pages at publish time. A theme is a template set plus a stylesheet. A scheduled job regenerates time-dependent pages. The content security policy allows only the site's own origin. Publishing writes regular files only: Caddy follows symbolic links, and inside its container `/data` holds its TLS keys (P0-09 review). P0-11's page checks crawl from `/`, so published pages join the axe gate once the root links to them.
+  Django templates write static pages at publish time. A theme is a template set plus a stylesheet. A scheduled job regenerates time-dependent pages. The content security policy allows only the site's own origin. Publishing writes regular files only: Caddy follows symbolic links, and inside its container `/data` holds its TLS keys (P0-09 review). P0-11's page checks crawl from `/`, but the CI bundle publishes nothing, so `/` answers 404 and they skip it. This task makes the CI bundle publish sample pages and makes the page checks require a page at `/`.
   *Done when:* publishing writes the files Caddy serves, and pages pass axe with no third-party requests.
 - **D1-10 Version history and restore** · S · `WEB-07` · after D1-08
   *Done when:* an editor restores an earlier version and the site republishes it.
