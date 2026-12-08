@@ -7,15 +7,18 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    # Weekly, so new advisories and expiring trivyignore.yaml entries show up without a change.
+    - cron: "41 4 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  # A pull request's newer push replaces its older run. Each commit on main has its own group,
-  # so every one of them gets a run.
-  group: scans-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # A pull request's newer push replaces its older run. Each commit on main, and each scheduled
+  # run, has its own group, so every one of them gets a run.
+  group: scans-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -108,26 +111,33 @@ jobs:
 
       - name: Prepare ZAP's working folder
         run: |
-          echo "ZAP_IMAGE=$(sed -n 's/^FROM \(.*\) AS zap$/\1/p' .github/scans/scanners.Dockerfile)" >> "$GITHUB_ENV"
+          image=$(sed -n 's/^FROM \(.*\) AS zap$/\1/p' .github/scans/scanners.Dockerfile)
+          if ! [[ $image =~ ^[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::ZAP's image is not pinned by digest: '$image'"
+            exit 1
+          fi
+          echo "ZAP_IMAGE=$image" >> "$GITHUB_ENV"
           mkdir "$RUNNER_TEMP/zap"
-          cp .github/scans/zap-rules.tsv "$RUNNER_TEMP/zap/"
-          # ZAP runs as its own user in its container and writes its reports here.
+          cp .github/scans/zap-rules.tsv .github/scans/zap-api-rules.tsv "$RUNNER_TEMP/zap/"
+          # ZAP runs as its own user in its container and works in this folder.
           chmod -R a+rwX "$RUNNER_TEMP/zap"
 
       # Passive only: ZAP spiders the site, the Ajax spider runs the browser app in Firefox, and
-      # every response is checked without attacking anything.
+      # every response is checked without attacking anything. ZAP reaches Caddy's published port
+      # through the host gateway. -silent keeps ZAP from updating its add-ons or calling home, so
+      # the scan rules are the pinned image's.
       - name: Scan the browser app
         run: >-
-          docker run --rm --network host --add-host "$SITE:127.0.0.1"
+          docker run --rm --add-host "$SITE:host-gateway"
           --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" "$ZAP_IMAGE"
-          zap-baseline.py -t "https://$SITE/app/" -j -c zap-rules.tsv -r app.html
+          zap-baseline.py -t "https://$SITE/app/" -j -c zap-rules.tsv -z "-silent"
 
       - name: Scan the API
         if: ${{ !cancelled() }}
         run: >-
-          docker run --rm --network host --add-host "$SITE:127.0.0.1"
+          docker run --rm --add-host "$SITE:host-gateway"
           --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" "$ZAP_IMAGE"
-          zap-baseline.py -t "https://$SITE/api/health" -c zap-rules.tsv -r api.html
+          zap-baseline.py -t "https://$SITE/api/health" -c zap-api-rules.tsv -z "-silent"
 
       - name: Show the logs
         if: failure()
@@ -168,12 +178,18 @@ jobs:
             | sha256sum --check --strict
           chmod +x "$RUNNER_TEMP/cosign"
 
+      # The signature must come from Trivy's release workflow, run for the pinned version's tag.
       - name: Check that Trivy's release workflow signed the pinned image
         run: |
           image=$(sed -n 's/^FROM \(.*\) AS trivy$/\1/p' .github/scans/scanners.Dockerfile)
-          "$RUNNER_TEMP/cosign" verify "${image%%:*}@${image##*@}" \
-            --certificate-identity-regexp '^https://github\.com/aquasecurity/trivy/\.github/workflows/.+$' \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          if ! [[ $image =~ ^(ghcr\.io/aquasecurity/trivy):([0-9]+\.[0-9]+\.[0-9]+)@(sha256:[0-9a-f]{64})$ ]]; then
+            echo "::error::Trivy's image is not pinned by version and digest: '$image'"
+            exit 1
+          fi
+          "$RUNNER_TEMP/cosign" verify "${BASH_REMATCH[1]}@${BASH_REMATCH[3]}" \
+            --certificate-identity "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/v${BASH_REMATCH[2]}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-github-workflow-trigger push > /dev/null
           echo "TRIVY_IMAGE=$image" >> "$GITHUB_ENV"
 
       # Fails on HIGH or CRITICAL advisories that have a fixed release, apart from the entries in
@@ -182,12 +198,12 @@ jobs:
         run: |
           status=0
           for name in web caddy; do
-            docker run --rm \
+            docker run --rm --cap-drop ALL --security-opt no-new-privileges:true \
               --volume "$RUNNER_TEMP/$name.tar:/scan/image.tar:ro" \
               --volume "$PWD/.github/scans/trivyignore.yaml:/scan/trivyignore.yaml:ro" \
               --volume trivy-cache:/root/.cache \
               "$TRIVY_IMAGE" image --input /scan/image.tar --scanners vuln \
               --severity HIGH,CRITICAL --ignore-unfixed --ignorefile /scan/trivyignore.yaml \
-              --exit-code 1 --no-progress || status=1
+              --exit-code 1 --no-progress --skip-version-check || status=1
           done
           exit "$status"
