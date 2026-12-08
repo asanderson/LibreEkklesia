@@ -54,10 +54,6 @@ class PythonTest(unittest.TestCase):
         self.assertIn("says 3.14", check_pins.python_problem(self.DOCKERFILE, "3.14\n") or "")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class DigestTest(unittest.TestCase):
     DIGEST = "sha256:" + "0" * 64
 
@@ -82,3 +78,15 @@ class DigestTest(unittest.TestCase):
     def test_a_stage_named_only_later_is_an_image(self) -> None:
         text = f"FROM build AS test\nFROM python:3.13.18-slim@{self.DIGEST} AS build\n"
         self.assertIn("uses build", check_pins.digest_problem({"a.Dockerfile": text}) or "")
+
+    def test_a_wrapped_from_line_fails(self) -> None:
+        for wrapped in (
+            "FROM ubuntu:latest \\\n    AS build\n",
+            "# escape=`\nFROM ubuntu:latest `\n    AS build\n",
+        ):
+            problem = check_pins.digest_problem({"a.Dockerfile": wrapped})
+            self.assertIn("keep on one line", problem or "")
+
+
+if __name__ == "__main__":
+    unittest.main()

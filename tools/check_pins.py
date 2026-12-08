@@ -75,6 +75,7 @@ DIGEST_PIN = re.compile(r"[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{
 FROM_LINE = re.compile(
     r"\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?\s*$", re.IGNORECASE
 )
+FROM_START = re.compile(r"\s*FROM\s", re.IGNORECASE)
 
 
 def digest_problem(dockerfiles: dict[str, str]) -> str | None:
@@ -83,6 +84,9 @@ def digest_problem(dockerfiles: dict[str, str]) -> str | None:
         for line in text.splitlines():
             match = FROM_LINE.match(line)
             if match is None:
+                if FROM_START.match(line):
+                    # A FROM line wrapped onto the next one: Docker joins them, this check can't.
+                    return f"Images: {name} has a FROM line to keep on one line: {line.strip()}"
                 continue
             image, stage = match.group(1), match.group(2)
             if image.lower() not in stages and DIGEST_PIN.fullmatch(image) is None:
