@@ -52,6 +52,14 @@ updates:
       - dependency-name: node
         update-types: ["version-update:semver-major"]
 
+  # The CI scanners' images (.github/scans/scanners.Dockerfile).
+  - package-ecosystem: docker
+    directory: /.github/scans
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

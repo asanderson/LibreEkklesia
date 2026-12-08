@@ -1,0 +1,3 @@
+# ZAP baseline rules (docs/stack-decisions.md, section 10). Every alert fails the scan unless a
+# line here sets its rule to INFO (reported, not failing) or IGNORE, with the reason in the
+# third column. Columns are separated by tabs: rule id, level, reason.

@@ -74,41 +74,112 @@ jobs:
         if: always()
         run: docker compose down --volumes
 
-  # Temporary: finds the digests to pin for the scanners and checks Trivy's signature.
-  resolve-pins:
-    name: Resolve scanner pins
+  zap-baseline:
+    name: ZAP baseline
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
-      - name: Image digests and creation dates
-        run: |
-          for image in ghcr.io/aquasecurity/trivy:0.76.2 docker.io/aquasec/trivy:0.76.2 \
-              ghcr.io/zaproxy/zaproxy:2.17.1 docker.io/zaproxy/zap-stable:2.17.1 \
-              ghcr.io/zaproxy/zaproxy:stable; do
-            echo "== $image"
-            docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' \
-              | python3 -c 'import json,sys; m=json.load(sys.stdin); print("digest", m["digest"], m["mediaType"]); [print(" ", x["digest"], x.get("platform")) for x in m.get("manifests", [])]' || true
-            docker buildx imagetools inspect "$image" --format '{{json .Image}}' \
-              | python3 -c 'import json,sys; i=json.load(sys.stdin); i=i.get("linux/amd64", i); print("created", i.get("created")); print("labels", {k: v for k, v in (i.get("config", {}).get("Labels") or {}).items() if "version" in k or "created" in k or "revision" in k})' || true
-          done
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: cosign release binary
+      - name: Write a throwaway .env
         run: |
-          base=https://github.com/sigstore/cosign/releases/download/v3.1.6
-          curl --silent --show-error --fail --location -o cosign "$base/cosign-linux-amd64"
-          curl --silent --show-error --fail --location -o checksums.txt "$base/cosign_checksums.txt"
-          sha256sum cosign
-          grep ' cosign-linux-amd64$' checksums.txt
-          chmod +x cosign
-          ./cosign version
+          {
+            echo "LIBREEKKLESIA_HOST=localhost"
+            echo "DJANGO_SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          } > .env
 
-      - name: Trivy's signature
+      - name: Start the bundle
         run: |
-          for repo in ghcr.io/aquasecurity/trivy docker.io/aquasec/trivy; do
-            digest=$(docker buildx imagetools inspect "$repo:0.76.2" --format '{{json .Manifest}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["digest"])')
-            echo "== $repo@$digest"
-            ./cosign verify "$repo@$digest" \
-              --certificate-identity-regexp '^https://github\.com/aquasecurity/trivy/\.github/workflows/.+$' \
-              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-              --output json | python3 -c 'import json,sys; [print(s.get("optional", {})) for s in json.load(sys.stdin)]' || true
+          docker compose up --build --detach --wait
+          for _ in $(seq 60); do
+            curl --silent --fail --insecure https://localhost/api/health && exit 0
+            sleep 2
           done
+          exit 1
+
+      - name: Prepare ZAP's working folder
+        run: |
+          echo "ZAP_IMAGE=$(sed -n 's/^FROM \(.*\) AS zap$/\1/p' .github/scans/scanners.Dockerfile)" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/zap"
+          cp .github/scans/zap-rules.tsv "$RUNNER_TEMP/zap/"
+          # ZAP runs as its own user in its container and writes its reports here.
+          chmod -R a+rwX "$RUNNER_TEMP/zap"
+
+      # Passive only: ZAP spiders the site, the Ajax spider runs the browser app in Firefox, and
+      # every response is checked without attacking anything.
+      - name: Scan the browser app
+        run: >-
+          docker run --rm --network host --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" "$ZAP_IMAGE"
+          zap-baseline.py -t https://localhost/app/ -j -c zap-rules.tsv -s -r app.html
+
+      - name: Scan the API
+        if: ${{ !cancelled() }}
+        run: >-
+          docker run --rm --network host --volume "$RUNNER_TEMP/zap:/zap/wrk:rw" "$ZAP_IMAGE"
+          zap-baseline.py -t https://localhost/api/health -c zap-rules.tsv -s -r api.html
+
+      - name: Show the logs
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Stop the bundle
+        if: always()
+        run: docker compose down --volumes
+
+  image-scan:
+    name: Image scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Write a throwaway .env
+        run: |
+          {
+            echo "LIBREEKKLESIA_HOST=localhost"
+            echo "DJANGO_SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          } > .env
+
+      - name: Build the web and Caddy images and save them to files
+        run: |
+          docker compose build web caddy
+          docker save --output "$RUNNER_TEMP/web.tar" libreekklesia-web:dev
+          docker save --output "$RUNNER_TEMP/caddy.tar" libreekklesia-caddy:dev
+
+      - name: Install cosign (the release binary, checked against its hash)
+        run: |
+          curl --silent --show-error --fail --location --output "$RUNNER_TEMP/cosign" \
+            https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
+          echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  $RUNNER_TEMP/cosign" \
+            | sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/cosign"
+
+      - name: Check that Trivy's release workflow signed the pinned image
+        run: |
+          image=$(sed -n 's/^FROM \(.*\) AS trivy$/\1/p' .github/scans/scanners.Dockerfile)
+          "$RUNNER_TEMP/cosign" verify "${image%%:*}@${image##*@}" \
+            --certificate-identity-regexp '^https://github\.com/aquasecurity/trivy/\.github/workflows/.+$' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          echo "TRIVY_IMAGE=$image" >> "$GITHUB_ENV"
+
+      # Fails on HIGH or CRITICAL advisories that have a fixed release, apart from the entries in
+      # trivyignore.yaml. Trivy reads the saved images, so it gets no access to Docker itself.
+      - name: Scan the web and Caddy images
+        run: |
+          status=0
+          for name in web caddy; do
+            docker run --rm \
+              --volume "$RUNNER_TEMP/$name.tar:/scan/image.tar:ro" \
+              --volume "$PWD/.github/scans/trivyignore.yaml:/scan/trivyignore.yaml:ro" \
+              --volume trivy-cache:/root/.cache \
+              "$TRIVY_IMAGE" image --input /scan/image.tar --scanners vuln \
+              --severity HIGH,CRITICAL --ignore-unfixed --ignorefile /scan/trivyignore.yaml \
+              --exit-code 1 --no-progress || status=1
+          done
+          exit "$status"

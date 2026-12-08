@@ -1,0 +1,9 @@
+# Advisories the image scan sets aside (docs/stack-decisions.md, section 2: advisories with no
+# fix yet). Each entry names the advisory, says why it is set aside, and ends on a date: after
+# expired_at, Trivy reports it again. The scan already skips advisories that have no fixed
+# release (--ignore-unfixed), so an entry here is for a fix that can't be taken yet.
+#
+#   - id: CVE-2026-12345
+#     statement: Why it does not apply, or what it waits for.
+#     expired_at: 2026-12-31
+vulnerabilities: []
