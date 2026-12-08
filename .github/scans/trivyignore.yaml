@@ -37,13 +37,15 @@ vulnerabilities:
       - pkg:deb/debian/libzstd1
     statement: Debian's libzstd, unused by the app; waits for a Python image with the fix
     expired_at: 2026-12-31
-  # BusyBox is the Caddy image's shell and small tools, which Caddy doesn't use. The fix (Alpine's
-  # 1.37.0-r32) isn't in any caddy:2.11.9-alpine image yet.
+  # BusyBox's HTTP daemon (the advisory is about its document root). The Caddy image carries
+  # BusyBox as its shell and small tools and never runs that daemon. The fix (Alpine's 1.37.0-r32)
+  # isn't in any caddy:2.11.9-alpine image yet.
   - id: CVE-2026-140044
     purls:
       - pkg:apk/alpine/busybox
+      - pkg:apk/alpine/busybox-binsh
       - pkg:apk/alpine/ssl_client
-    statement: BusyBox in the Caddy image, unused by Caddy; waits for a Caddy image with the fix
+    statement: BusyBox's HTTP daemon, never run in the Caddy image; waits for a Caddy image with the fix
     expired_at: 2026-12-31
   # golang.org/x/net 0.60.0 in Caddy's binary. The advisory is a denial of service when its html
   # package parses crafted HTML. Here Caddy only serves files and forwards API calls, and neither
