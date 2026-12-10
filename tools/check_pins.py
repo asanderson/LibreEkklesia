@@ -7,9 +7,10 @@
   workflows set up the same version.
 - Python: the web image's Python has the minor version that backend/.python-version gives CI
   and development.
-- Images: every FROM line in deploy/*.Dockerfile and .github/scans/scanners.Dockerfile names a
-  tag and a sha256 digest, apart from a build stage named earlier, so neither the deploy images
-  nor the CI scanners can change under a tag.
+- Images: every FROM line in deploy/*.Dockerfile, .github/scans/scanners.Dockerfile and
+  .github/release/*.Dockerfile names a tag and a sha256 digest, apart from a build stage named
+  earlier, so neither the deploy images, the CI scanners nor the release's BuildKit can change
+  under a tag.
 
 The Checks workflow runs this. Exit 1 when any pair disagrees.
 """
@@ -106,6 +107,7 @@ def main() -> int:
         for path in [
             *(ROOT / "deploy").glob("*.Dockerfile"),
             ROOT / ".github" / "scans" / "scanners.Dockerfile",
+            *(ROOT / ".github" / "release").glob("*.Dockerfile"),
         ]
     }
     problems = [

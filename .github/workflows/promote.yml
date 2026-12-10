@@ -1,0 +1,39 @@
+# Staged rollout (docs/stack-decisions.md, section 8, guardrail 6; docs/releasing.md): once the
+# pilot's release has been there for 3 days and nobody has pulled it, it becomes a full release
+# and the latest one, which is the public channel. Task P0-12.
+name: Promote
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: promote
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Promote releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # Edits the chosen release: no longer a pre-release, and the latest one.
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cosign
+        uses: ./.github/actions/cosign
+
+      # Checks the signature on the release's release.json, and that its commit is on main,
+      # before it promotes anything.
+      - name: Promote the pilot's release once it has been there 3 days
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/promote_release.py promote

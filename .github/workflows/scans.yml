@@ -215,31 +215,10 @@ jobs:
           # only through their read permission for others.
           chmod a+r "$RUNNER_TEMP/web.tar" "$RUNNER_TEMP/caddy.tar"
 
-      - name: Install cosign (the release binary, checked against its hash)
-        run: |
-          curl --silent --show-error --fail --location --output "$RUNNER_TEMP/cosign" \
-            https://github.com/sigstore/cosign/releases/download/v3.1.6/cosign-linux-amd64
-          echo "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6  $RUNNER_TEMP/cosign" \
-            | sha256sum --check --strict
-          chmod +x "$RUNNER_TEMP/cosign"
-
-      # The signature must come from Trivy's release workflow, run in Trivy's own repository for
-      # the pinned version's tag. The workflow can be called from any repository, so the caller's
-      # repository and ref are checked too, not only the workflow's identity.
-      - name: Check that Trivy's release workflow signed the pinned image
-        run: |
-          image=$(sed -n 's/^FROM \(.*\) AS trivy$/\1/p' .github/scans/scanners.Dockerfile)
-          if ! [[ $image =~ ^(ghcr\.io/aquasecurity/trivy):([0-9]+\.[0-9]+\.[0-9]+)@(sha256:[0-9a-f]{64})$ ]]; then
-            echo "::error::Trivy's image is not pinned by version and digest: '$image'"
-            exit 1
-          fi
-          "$RUNNER_TEMP/cosign" verify "${BASH_REMATCH[1]}@${BASH_REMATCH[3]}" \
-            --certificate-identity "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/v${BASH_REMATCH[2]}" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            --certificate-github-workflow-trigger push \
-            --certificate-github-workflow-repository aquasecurity/trivy \
-            --certificate-github-workflow-ref "refs/tags/v${BASH_REMATCH[2]}" > /dev/null
-          echo "TRIVY_IMAGE=$image" >> "$GITHUB_ENV"
+      # cosign checks that Trivy's release workflow signed the pinned image, and the action sets
+      # TRIVY_IMAGE to it.
+      - name: Check Trivy's image
+        uses: ./.github/actions/trivy
 
       # Fails on HIGH or CRITICAL advisories that have a fixed release, apart from the entries in
       # trivyignore.yaml. Trivy reads the saved images, so it gets no access to Docker itself.

@@ -1,0 +1,30 @@
+# Trivy runs from the image pinned in .github/scans/scanners.Dockerfile, and only once cosign has
+# confirmed that Trivy's release workflow signed that exact digest (docs/stack-decisions.md,
+# section 10). Trivy's own GitHub Action is not used (section 14, supply-chain incidents).
+name: Check Trivy's image
+description: Checks the signature on Trivy's pinned image and sets TRIVY_IMAGE to it.
+
+runs:
+  using: composite
+  steps:
+    - name: Install cosign
+      uses: ./.github/actions/cosign
+
+    # The signature must come from Trivy's release workflow, run in Trivy's own repository for
+    # the pinned version's tag. The workflow can be called from any repository, so the caller's
+    # repository and ref are checked too, not only the workflow's identity.
+    - name: Check that Trivy's release workflow signed the pinned image
+      shell: bash
+      run: |
+        image=$(sed -n 's/^FROM \(.*\) AS trivy$/\1/p' .github/scans/scanners.Dockerfile)
+        if ! [[ $image =~ ^(ghcr\.io/aquasecurity/trivy):([0-9]+\.[0-9]+\.[0-9]+)@(sha256:[0-9a-f]{64})$ ]]; then
+          echo "::error::Trivy's image is not pinned by version and digest: '$image'"
+          exit 1
+        fi
+        cosign verify "${BASH_REMATCH[1]}@${BASH_REMATCH[3]}" \
+          --certificate-identity "https://github.com/aquasecurity/trivy/.github/workflows/reusable-release.yaml@refs/tags/v${BASH_REMATCH[2]}" \
+          --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+          --certificate-github-workflow-trigger push \
+          --certificate-github-workflow-repository aquasecurity/trivy \
+          --certificate-github-workflow-ref "refs/tags/v${BASH_REMATCH[2]}" > /dev/null
+        echo "TRIVY_IMAGE=$image" >> "$GITHUB_ENV"

@@ -97,10 +97,10 @@ flowchart LR
   Reproducible image builds, bill of materials, keyless Sigstore signing, signed list of image digests, publication to the GitHub container registry, no long-lived publish secrets. Pilot channel first; public channel 3 days later unless pulled.
   *Done when:* two builds of one commit give the same digests and the published image passes signature verification.
 - **P0-13 Spikes before drop 1 commits** · S each · builder
-  a) Trix keyboard and screen-reader behaviour: go or no-go; on no-go, alternatives go back to the owner. b) HTML sanitizer library for the server-side allowlist. c) Public site search: own small script or a vendored library. d) One supported server distribution for the installer. e) Google Workspace mail relay details for the pilot.
+  a) Trix keyboard and screen-reader behaviour: go or no-go; on no-go, alternatives go back to the owner. b) HTML sanitizer library for the server-side allowlist. c) Public site search: own small script or a vendored library. d) One supported server distribution for the installer; P0-12 publishes x86-64 images only, so an Arm server needs arm64 builds added first. e) Google Workspace mail relay details for the pilot.
   *Done when:* each spike's result and reason are recorded in `stack-decisions.md`.
 - **P0-14 Updater prototype** · M · builder · after P0-12
-  Host systemd timer that verifies signature and digest, snapshots the database, health-checks after the update, and returns to the previous digest and snapshot on failure. Triggered by a request file, never a privileged API. Stops the worker before the new web container runs migrations, and gives containers a stop grace period long enough for a running backup (P0-09 review).
+  Host systemd timer that verifies signature and digest, snapshots the database, health-checks after the update, and returns to the previous digest and snapshot on failure. Triggered by a request file, never a privileged API. Stops the worker before the new web container runs migrations, and gives containers a stop grace period long enough for a running backup (P0-09 review). Finds and checks a release as `releasing.md` describes (P0-12): verified candidates only, `release.json`'s signature with the workflow, repository, tag and commit, a newer version only, each image's signature by digest, and a warning to the admin when no newer release has appeared for weeks.
   *Done when:* a deliberately broken release rolls itself back in a test machine.
 
 **Checkpoint, end of phase 0:** the skeleton runs end to end, every scan is green, a signed image is on the test channel, rollback is proven, and the owner reviews before drop 1 starts.
@@ -389,3 +389,4 @@ Each item needs an owner decision at phase start before any work begins.
 - 28 November 2026: reading 9 added with P0-08: the browser app lives under `/app/`.
 - 28 November 2026: notes from the P0-09 review added to P0-14, D1-09 and D1-24.
 - 7 December 2026: notes from P0-11 added to D1-05, D1-09 and D2-11: the page checks crawl signed out, from `/` and `/app/`.
+- 10 December 2026: notes from P0-12 added to P0-13 (the images are x86-64 only) and P0-14 (how the updater finds and checks a release).

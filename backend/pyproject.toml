@@ -15,6 +15,8 @@ dependencies = [
 [tool.uv]
 required-version = ">=0.13.4"
 package = false
+# Wheels only: no package's build code runs when the backend is installed (P0-12 review).
+no-build = true
 exclude-newer = "7 days"
 add-bounds = "minor"
 

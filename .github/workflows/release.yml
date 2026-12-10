@@ -1,0 +1,339 @@
+# Release pipeline (task P0-12, docs/releasing.md). On every change it builds the web and Caddy
+# images twice, on separate runners, and fails unless both builds give the same digests; it also
+# writes their bills of materials. When the owner publishes a GitHub release, the release becomes
+# a pre-release (the pilot channel) at once, and the first build's images are pushed to the
+# GitHub container registry, signed through Sigstore without stored keys, and listed by digest
+# in release.json, which is signed too and attached to the release with the bills of materials.
+name: Release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # A pull request's newer push replaces its older run. Each commit on main and each release has
+  # its own group, so every one of them gets a run.
+  group: release-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Check the release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Check out the repository
+        if: github.event_name == 'release'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Only reviewed code is released: the tag must name a version and point into main.
+      - name: Check the tag and the commit it points to
+        id: tag
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if ! [[ $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Release tags look like v1.2.3, not '$TAG'."
+            exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/tags/$TAG" ]; then
+            echo "::error::This run is for $GITHUB_REF, not refs/tags/$TAG."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$TAG points to $GITHUB_SHA, which is not on main."
+            exit 1
+          fi
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+  # A release starts on the pilot channel, whatever its form said: a pre-release, not the latest
+  # one. It runs straight away, without waiting for the checks, so that a release published by
+  # mistake as the latest one stays so for seconds only. Its signed files come later, from the
+  # publishing job, and installs act only on those.
+  pilot:
+    name: Start on the pilot channel
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # Edits this release only. Checks out nothing and runs no code but gh.
+    permissions:
+      contents: write
+    steps:
+      - name: Make the release a pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release edit --repo "$GITHUB_REPOSITORY" --prerelease --latest=false -- "$TAG"
+
+  build:
+    name: Build (${{ matrix.build }})
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      # One after the other, so that a build time leaking into an image shows up as a difference.
+      max-parallel: 1
+      matrix:
+        build: [first, second]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A release build (with a version) also points the browser app's source link at the commit.
+      - name: Build the images in the pinned BuildKit
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: python3 tools/release_images.py build --out "$RUNNER_TEMP/images" --version "$VERSION"
+
+      - name: Keep the digests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.build }}
+          path: ${{ runner.temp }}/images/digests.json
+          if-no-files-found: error
+          retention-days: 5
+
+      - name: Keep the images
+        if: matrix.build == 'first'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: images
+          path: ${{ runner.temp }}/images/*.tar
+          if-no-files-found: error
+          retention-days: 5
+          # The image layers inside are compressed already.
+          compression-level: 0
+
+  reproducible:
+    name: Reproducible images
+    needs: build
+    # Runs even when a build fails: a skipped required check would count as passed.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Check that both builds finished
+        if: needs.build.result != 'success'
+        run: |
+          echo "::error::The two builds did not both succeed, so there is nothing to compare."
+          exit 1
+
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get both builds' digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digests-*
+          path: ${{ runner.temp }}/digests
+
+      - name: Check that both builds gave the same digests
+        run: |
+          python3 tools/release_images.py compare \
+            "$RUNNER_TEMP/digests/digests-first/digests.json" \
+            "$RUNNER_TEMP/digests/digests-second/digests.json"
+
+  sbom:
+    name: Bills of materials
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the first build's images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+
+      - name: Check Trivy's image
+        uses: ./.github/actions/trivy
+
+      # SPDX documents for both images (operating system packages, Python packages and Caddy's
+      # Go modules) and for the browser app's packages, which the Caddy image carries bundled
+      # into one script. Trivy runs as root without capabilities, so it reads and writes the
+      # runner's files only through their permissions for others.
+      - name: Write the bills of materials
+        run: |
+          out="$RUNNER_TEMP/sboms"
+          mkdir "$out"
+          chmod a+rwx "$out"
+          for name in web caddy; do
+            mkdir "$RUNNER_TEMP/oci-$name"
+            tar --extract --file "$RUNNER_TEMP/images/$name.tar" --directory "$RUNNER_TEMP/oci-$name"
+            chmod -R a+rX "$RUNNER_TEMP/oci-$name"
+            docker run --rm --cap-drop ALL --security-opt no-new-privileges:true \
+              --volume "$RUNNER_TEMP/oci-$name:/scan/image:ro" --volume "$out:/scan/out:rw" \
+              "$TRIVY_IMAGE" image --input /scan/image --format spdx-json \
+              --output "/scan/out/$name.spdx.json" --no-progress --skip-version-check
+          done
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges:true \
+            --volume "$PWD/frontend/package.json:/scan/app/package.json:ro" \
+            --volume "$PWD/frontend/pnpm-lock.yaml:/scan/app/pnpm-lock.yaml:ro" \
+            --volume "$out:/scan/out:rw" \
+            "$TRIVY_IMAGE" fs /scan/app --format spdx-json \
+            --output /scan/out/browser-app.spdx.json --no-progress --skip-version-check
+          for file in "$out"/*.spdx.json; do
+            echo "$(basename "$file"): $(jq '.packages | length' "$file") packages"
+          done
+
+      - name: Keep the bills of materials
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sboms
+          path: ${{ runner.temp }}/sboms/*.spdx.json
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    name: Sign and publish
+    if: github.event_name == 'release'
+    needs: [check, pilot, reproducible, sbom]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # It pushes images and their signatures (packages), proves its identity to Sigstore with the
+    # workflow's OIDC token (id-token) and attaches files to the release (contents). It builds
+    # nothing and runs no dependency's code: the images come from the build jobs, which can only
+    # read.
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the first build's images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+
+      - name: Get the second build's digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: digests-second
+          path: ${{ runner.temp }}/digests-second
+
+      - name: Get the bills of materials
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sboms
+          path: ${{ runner.temp }}/release
+
+      # The images to publish must be the ones the second build made on its own runner.
+      - name: Check the images against the second build, and write release.json
+        run: |
+          python3 tools/release_images.py verify --images "$RUNNER_TEMP/images" \
+            --digests "$RUNNER_TEMP/digests-second/digests.json"
+          python3 tools/release_images.py manifest --version "$VERSION" --commit "$GITHUB_SHA" \
+            --digests "$RUNNER_TEMP/digests-second/digests.json" --sboms "$RUNNER_TEMP/release" \
+            --out "$RUNNER_TEMP/release/release.json"
+
+      - name: Install cosign
+        uses: ./.github/actions/cosign
+
+      - name: Log in to the GitHub container registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Push the images, keeping their digests
+        run: |
+          python3 tools/release_images.py push --images "$RUNNER_TEMP/images" \
+            --manifest "$RUNNER_TEMP/release/release.json"
+
+      # Keyless: cosign proves this job's identity to Sigstore with the workflow's OIDC token, and
+      # each signature's certificate names this workflow file and the tag it ran for.
+      - name: Sign the images and release.json
+        working-directory: ${{ runner.temp }}/release
+        # Each list is read into a variable first: under bash -e, a command that fails inside
+        # "for x in $(...)" would not stop the step.
+        run: |
+          refs=$(jq -r '.images[]' release.json)
+          for ref in $refs; do
+            cosign sign --yes "$ref"
+          done
+          cosign sign-blob --yes --bundle release.json.sigstore.json release.json
+
+      # The same checks an install makes before it updates (docs/releasing.md): release.json and
+      # each image, signed by this workflow for this tag's release, from this commit.
+      - name: Check the signatures as an install would
+        working-directory: ${{ runner.temp }}/release
+        run: |
+          python3 "$GITHUB_WORKSPACE/tools/release_images.py" check-signatures --tag "$TAG" \
+            --manifest release.json --bundle release.json.sigstore.json --images
+
+      # Installs pull without signing in, so the pilot must never get a release it can't pull.
+      # The first release stops here until both packages are public (docs/releasing.md).
+      - name: Check that installs can pull the images without signing in
+        run: |
+          status=0
+          refs=$(jq -r '.images[]' "$RUNNER_TEMP/release/release.json")
+          for ref in $refs; do
+            if ! skopeo inspect --no-creds --raw "docker://$ref" > /dev/null; then
+              echo "::error::$ref can't be pulled without signing in: make its package public, then re-run this job."
+              status=1
+            fi
+          done
+          exit "$status"
+
+      # Last, so the pilot sees the release only once everything above has passed.
+      - name: Attach release.json, its signature and the bills of materials
+        working-directory: ${{ runner.temp }}/release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            release.json release.json.sigstore.json ./*.spdx.json
+
+      # Only the pilot's newest release goes public (owner, 10 December 2026). The pre-releases
+      # this one replaces are marked, so none of them can go public later, not even if this one
+      # is pulled.
+      - name: Mark the pre-releases this one replaces
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jq --null-input --arg tag "$TAG" '{superseded_by: $tag}' > "$RUNNER_TEMP/superseded.json"
+          replaced=$(python3 tools/promote_release.py replaced "$TAG")
+          for old in $replaced; do
+            gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$old" "$RUNNER_TEMP/superseded.json"
+            echo "Marked $old as replaced by $TAG"
+          done
+
+      - name: Log out of the registry
+        if: always()
+        run: docker logout ghcr.io

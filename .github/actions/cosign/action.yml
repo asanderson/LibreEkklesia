@@ -1,0 +1,21 @@
+# cosign's release binary, checked against its hash, for the workflows that verify or make
+# Sigstore signatures (docs/stack-decisions.md, section 10). Dependabot can't see the version and
+# hash below: update both together, by hand, from the release's cosign_checksums.txt.
+name: Install cosign
+description: Installs cosign's pinned release binary and puts it on the PATH.
+
+runs:
+  using: composite
+  steps:
+    - name: Install cosign (the release binary, checked against its hash)
+      shell: bash
+      env:
+        COSIGN_VERSION: v3.1.6
+        COSIGN_SHA256: 318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6
+      run: |
+        mkdir -p "$RUNNER_TEMP/cosign"
+        curl --silent --show-error --fail --location --output "$RUNNER_TEMP/cosign/cosign" \
+          "https://github.com/sigstore/cosign/releases/download/$COSIGN_VERSION/cosign-linux-amd64"
+        echo "$COSIGN_SHA256  $RUNNER_TEMP/cosign/cosign" | sha256sum --check --strict
+        chmod +x "$RUNNER_TEMP/cosign/cosign"
+        echo "$RUNNER_TEMP/cosign" >> "$GITHUB_PATH"
