@@ -280,8 +280,11 @@ jobs:
       # each signature's certificate names this workflow file and the tag it ran for.
       - name: Sign the images and release.json
         working-directory: ${{ runner.temp }}/release
+        # Each list is read into a variable first: under bash -e, a command that fails inside
+        # "for x in $(...)" would not stop the step.
         run: |
-          for ref in $(jq -r '.images[]' release.json); do
+          refs=$(jq -r '.images[]' release.json)
+          for ref in $refs; do
             cosign sign --yes "$ref"
           done
           cosign sign-blob --yes --bundle release.json.sigstore.json release.json
@@ -299,7 +302,8 @@ jobs:
       - name: Check that installs can pull the images without signing in
         run: |
           status=0
-          for ref in $(jq -r '.images[]' "$RUNNER_TEMP/release/release.json"); do
+          refs=$(jq -r '.images[]' "$RUNNER_TEMP/release/release.json")
+          for ref in $refs; do
             if ! skopeo inspect --no-creds --raw "docker://$ref" > /dev/null; then
               echo "::error::$ref can't be pulled without signing in: make its package public, then re-run this job."
               status=1
@@ -324,7 +328,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           jq --null-input --arg tag "$TAG" '{superseded_by: $tag}' > "$RUNNER_TEMP/superseded.json"
-          for old in $(python3 tools/promote_release.py replaced "$TAG"); do
+          replaced=$(python3 tools/promote_release.py replaced "$TAG")
+          for old in $replaced; do
             gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$old" "$RUNNER_TEMP/superseded.json"
             echo "Marked $old as replaced by $TAG"
           done

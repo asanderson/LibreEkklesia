@@ -74,7 +74,8 @@ IDENTITY=(
 )
 cosign verify-blob "${IDENTITY[@]}" --bundle release.json.sigstore.json release.json
 jq -e --arg tag "$TAG" '.tag == $tag and .version == ($tag | ltrimstr("v"))' release.json
-for ref in $(jq -r '.images[]' release.json); do
+refs=$(jq -r '.images[]' release.json)
+for ref in $refs; do
   cosign verify "${IDENTITY[@]}" "$ref" > /dev/null
 done
 jq -r '.sboms | to_entries[] | "\(.value | ltrimstr("sha256:"))  \(.key)"' release.json | sha256sum --check
