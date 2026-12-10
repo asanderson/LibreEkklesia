@@ -60,6 +60,15 @@ updates:
     cooldown:
       default-days: 7
 
+  # The BuildKit that builds the release images (.github/release/buildkit.Dockerfile). A newer
+  # BuildKit may change the images' digests for commits from then on, never for earlier ones.
+  - package-ecosystem: docker
+    directory: /.github/release
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

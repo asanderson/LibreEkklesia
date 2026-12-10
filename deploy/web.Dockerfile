@@ -1,6 +1,8 @@
 # The web image: Django under Gunicorn, and the task worker (docs/stack-decisions.md, section 7).
 # Build from the repository root: docker build --file deploy/web.Dockerfile .
 # Base images are pinned by digest and were at least 7 days old when chosen (section 2).
+# Releases build it with tools/release_images.py, and two builds of one commit must give the same
+# image (docs/releasing.md): nothing here may depend on when or where it is built.
 
 FROM python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS base
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -16,15 +18,18 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_PYTHON_DOWNLOADS=never \
     UV_PROJECT_ENVIRONMENT=/app/.venv
 COPY backend/pyproject.toml backend/uv.lock ./
+# With SOURCE_DATE_EPOCH set, as release builds set it, the bytecode uv compiles records each
+# source file's hash instead of its time.
+ARG SOURCE_DATE_EPOCH
 RUN uv sync --locked --no-dev
 
 FROM base AS runtime
 # pip comes with the Python image but never runs in this one, and the packages it bundles carry
-# advisories of their own (P0-11's image scan), so it goes.
+# advisories of their own (P0-11's image scan), so it goes. The app user goes straight into
+# /etc/passwd and /etc/group: useradd would also record the day of the build.
 RUN python -m pip uninstall --yes --root-user-action=ignore pip \
-    && groupadd --system --gid 10001 app \
-    && useradd --system --uid 10001 --gid app --home-dir /app --no-create-home \
-        --shell /usr/sbin/nologin app \
+    && echo "app:x:10001:" >> /etc/group \
+    && echo "app:x:10001:10001::/app:/usr/sbin/nologin" >> /etc/passwd \
     && mkdir -p /data/media /data/site \
     && chown -R app:app /data
 COPY --from=build /app/.venv /app/.venv
