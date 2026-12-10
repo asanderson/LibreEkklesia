@@ -3,30 +3,46 @@
 import contextlib
 import datetime
 import io
+import json
 import os
+import subprocess
 import unittest
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 from unittest import mock
 
 import promote_release
+import release_images
 
 NOW = datetime.datetime(2026, 12, 10, 9, 0, tzinfo=datetime.UTC)
-SIGNED = [{"name": "release.json"}, {"name": "release.json.sigstore.json"}]
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+DOWNLOADS = "https://github.com/asanderson/LibreEkklesia/releases/download"
+
+
+def ago(days: float) -> str:
+    return (NOW - datetime.timedelta(days=days)).isoformat().replace("+00:00", "Z")
 
 
 def release(
     tag: str, *, days_ago: float = 4, prerelease: bool = True, **fields: object
 ) -> dict[str, Any]:
-    """A release as GitHub lists it, signed and out for days_ago days unless fields say else."""
-    published = NOW - datetime.timedelta(days=days_ago)
+    """A release as GitHub lists it, published and signed days_ago days ago, unless fields say
+    otherwise."""
+    assets = [
+        {
+            "name": name,
+            "created_at": ago(days_ago),
+            "browser_download_url": f"{DOWNLOADS}/{tag}/{name}",
+        }
+        for name in (promote_release.MANIFEST, promote_release.BUNDLE)
+    ]
     return {
         "id": 1,
         "tag_name": tag,
         "prerelease": prerelease,
         "draft": False,
-        "published_at": published.isoformat().replace("+00:00", "Z"),
-        "assets": SIGNED,
+        "published_at": ago(days_ago),
+        "assets": assets,
         **fields,
     }
 
@@ -36,33 +52,34 @@ class ChooseTest(unittest.TestCase):
         found = promote_release.choose(list(releases), NOW)
         return None if found is None else str(found["tag_name"])
 
-    def test_a_signed_pre_release_out_for_3_days_is_promoted(self) -> None:
+    def test_the_pilots_release_goes_public_after_3_days(self) -> None:
         self.assertEqual(self.chosen(release("v0.1.0", days_ago=3)), "v0.1.0")
-
-    def test_a_younger_pre_release_waits(self) -> None:
         self.assertIsNone(self.chosen(release("v0.1.0", days_ago=2.9)))
 
-    def test_an_unsigned_or_draft_release_is_never_promoted(self) -> None:
-        self.assertIsNone(self.chosen(release("v0.1.0", assets=[{"name": "release.json"}])))
-        self.assertIsNone(self.chosen(release("v0.1.0", draft=True, published_at=None)))
+    def test_the_3_days_count_from_the_upload_of_the_signed_files(self) -> None:
+        rerun = release("v0.1.0", days_ago=5)
+        rerun["assets"][0]["created_at"] = ago(1)
+        self.assertIsNone(self.chosen(rerun))
 
-    def test_tags_that_are_not_versions_are_ignored(self) -> None:
-        self.assertIsNone(self.chosen(release("test"), release("v1.2"), release("v01.2.3")))
-
-    def test_the_newest_ready_pre_release_is_promoted(self) -> None:
-        chosen = self.chosen(
-            release("v0.2.0", days_ago=5),
-            release("v0.10.0", days_ago=4),
-            release("v0.11.0", days_ago=1),
-            release("v0.9.0", days_ago=6),
+    def test_a_pre_release_that_a_newer_one_replaced_never_goes_public(self) -> None:
+        self.assertIsNone(self.chosen(release("v0.1.0", days_ago=5), release("v0.1.1", days_ago=1)))
+        self.assertEqual(
+            self.chosen(release("v0.1.0", days_ago=8), release("v0.1.1", days_ago=4)), "v0.1.1"
         )
-        self.assertEqual(chosen, "v0.10.0")
 
-    def test_promotion_never_goes_below_the_public_release(self) -> None:
-        public = release("v0.3.0", prerelease=False)
-        self.assertIsNone(self.chosen(public, release("v0.2.0")))
-        self.assertIsNone(self.chosen(public, release("v0.3.0", id=2)))
-        self.assertEqual(self.chosen(public, release("v0.3.1")), "v0.3.1")
+    def test_unsigned_and_draft_releases_are_not_on_the_pilot(self) -> None:
+        failed = release("v0.2.0", days_ago=1, assets=[])
+        draft = release("v0.3.0", days_ago=1, draft=True, published_at=None)
+        self.assertEqual(self.chosen(release("v0.1.0"), failed, draft), "v0.1.0")
+        self.assertIsNone(self.chosen(failed, draft))
+
+    def test_a_public_newest_release_needs_nothing(self) -> None:
+        self.assertIsNone(self.chosen(release("v0.1.0", prerelease=False)))
+        self.assertIsNone(self.chosen(release("v0.2.0", prerelease=False), release("v0.1.0")))
+
+    def test_versions_compare_as_numbers_and_other_tags_are_ignored(self) -> None:
+        self.assertEqual(self.chosen(release("v0.9.0"), release("v0.10.0")), "v0.10.0")
+        self.assertIsNone(self.chosen(release("test"), release("v1.2"), release("v01.2.3")))
 
 
 class FakeApi:
@@ -79,16 +96,55 @@ class FakeApi:
         return {}
 
 
+class FakeShell(release_images.Shell):
+    def __init__(self, *, verifies: bool = True) -> None:
+        self.commands: list[list[str]] = []
+        self.verifies = verifies
+
+    def output(self, command: Sequence[str]) -> str:
+        self.commands.append(list(command))
+        if not self.verifies:
+            raise subprocess.CalledProcessError(1, list(command))
+        return ""
+
+
+def fetch_for(version: str) -> promote_release.Download:
+    """Serves a well-formed release.json for version, and a bundle."""
+    digests = {"web": "sha256:" + "a" * 64, "caddy": "sha256:" + "b" * 64}
+    sbom = json.dumps({"spdxVersion": "SPDX-2.3", "packages": [{}, {}]}).encode()
+    sboms = dict.fromkeys(release_images.SBOMS, sbom)
+    manifest = release_images.release_manifest(version, COMMIT, digests, sboms)
+
+    def fetch(url: str) -> bytes:
+        if url.endswith("/release.json"):
+            return json.dumps(manifest).encode()
+        return b"{}"
+
+    return fetch
+
+
 @mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "asanderson/LibreEkklesia"})
 class MainTest(unittest.TestCase):
-    def run_main(self, api: FakeApi, *argv: str) -> str:
-        with contextlib.redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(promote_release.main(list(argv), api=api, now=NOW), 0)
-        return output.getvalue()
+    def run_main(
+        self, api: FakeApi, *argv: str, shell: FakeShell | None = None, version: str = "0.1.0"
+    ) -> tuple[int, str]:
+        with (
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            contextlib.redirect_stderr(output),
+        ):
+            status = promote_release.main(
+                list(argv), api=api, fetch=fetch_for(version), shell=shell or FakeShell(), now=NOW
+            )
+        return status, output.getvalue()
 
-    def test_the_chosen_release_becomes_the_latest_full_release(self) -> None:
-        api = FakeApi([release("v0.1.0", id=42)])
-        self.assertIn("Promoted v0.1.0", self.run_main(api))
+    def test_the_checked_release_becomes_the_latest_full_release(self) -> None:
+        api, shell = FakeApi([release("v0.1.0", id=42)]), FakeShell()
+        status, output = self.run_main(api, shell=shell)
+        self.assertEqual(status, 0)
+        self.assertIn("Promoted v0.1.0 to the public channel", output)
+        (verify,) = shell.commands
+        self.assertEqual(verify[:2], ["cosign", "verify-blob"])
+        self.assertIn("refs/tags/v0.1.0", verify)
         self.assertEqual(
             api.calls[-1],
             (
@@ -98,20 +154,37 @@ class MainTest(unittest.TestCase):
             ),
         )
 
-    def test_a_dry_run_changes_nothing(self) -> None:
+    def test_a_release_whose_signature_fails_stays_on_the_pilot(self) -> None:
         api = FakeApi([release("v0.1.0")])
-        self.assertIn("Would promote v0.1.0", self.run_main(api, "--dry-run"))
+        status, output = self.run_main(api, shell=FakeShell(verifies=False))
+        self.assertEqual(status, 1)
+        self.assertIn("v0.1.0 stays on the pilot channel", output)
+        self.assertEqual([call[0] for call in api.calls], ["GET"])
+
+    def test_a_release_json_for_another_version_stays_on_the_pilot(self) -> None:
+        api = FakeApi([release("v0.2.0")])
+        status, output = self.run_main(api, version="0.1.0")
+        self.assertEqual(status, 1)
+        self.assertIn("is for v0.1.0, not v0.2.0", output)
+
+    def test_a_dry_run_checks_but_changes_nothing(self) -> None:
+        api, shell = FakeApi([release("v0.1.0")]), FakeShell()
+        status, output = self.run_main(api, "--dry-run", shell=shell)
+        self.assertEqual((status, output), (0, "Would promote v0.1.0 to the public channel.\n"))
+        self.assertEqual(len(shell.commands), 1)
         self.assertEqual([call[0] for call in api.calls], ["GET"])
 
     def test_every_page_of_releases_is_read(self) -> None:
         old = [release(f"v0.0.{n}", prerelease=False) for n in range(150)]
         api = FakeApi([*old, release("v0.1.0", id=7)])
-        self.assertIn("Promoted v0.1.0", self.run_main(api))
+        self.assertEqual(self.run_main(api)[0], 0)
         self.assertEqual([call[0] for call in api.calls], ["GET", "GET", "PATCH"])
 
     def test_nothing_to_promote_is_said_plainly(self) -> None:
         api = FakeApi([release("v0.1.0", days_ago=1)])
-        self.assertIn("Nothing to promote", self.run_main(api))
+        status, output = self.run_main(api)
+        self.assertEqual(status, 0)
+        self.assertIn("Nothing to promote", output)
         self.assertEqual([call[0] for call in api.calls], ["GET"])
 
 

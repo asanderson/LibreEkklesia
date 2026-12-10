@@ -1,26 +1,32 @@
-"""Move a release from the pilot channel to the public channel after 3 days (docs/releasing.md).
+"""Move the pilot's release to the public channel once it has been there 3 days (docs/releasing.md).
 
-A new release is a GitHub pre-release: the pilot channel, which the pilot install follows. The
-Promote workflow runs this daily. Once the newest pre-release has been out for 3 days, and
-nobody has pulled it by deleting it, it becomes a full release and the latest one: the public
-channel. Only a release that the Release workflow finished, with a signed release.json, is
-promoted, and promotion never goes back to a version older than the current public release.
+The Promote workflow runs this daily. The pilot follows the newest release that carries a signed
+release.json; a new release is a GitHub pre-release. Once that newest release has carried its
+signed files for 3 days and nobody has pulled it, this checks the signature on its release.json
+with cosign and makes it a full release and the latest one: the public channel.
 
-Needs GITHUB_REPOSITORY and a token in GH_TOKEN that may edit releases (contents: write).
+Only the pilot's newest release goes public. A pre-release that a newer one replaced before its
+3 days were up never does, and a public release is never replaced by an older version.
+
+Needs GITHUB_REPOSITORY, a token in GH_TOKEN that may edit releases (contents: write) and cosign.
 """
 
 import argparse
 import datetime
 import json
 import os
+import pathlib
 import re
 import sys
+import tempfile
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+import release_images
+
 PILOT_PERIOD = datetime.timedelta(days=3)
-SIGNED_FILES = frozenset({"release.json", "release.json.sigstore.json"})
+MANIFEST, BUNDLE = "release.json", "release.json.sigstore.json"
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 PAGE_SIZE = 100
 
@@ -28,6 +34,7 @@ Release = Mapping[str, Any]
 Version = tuple[int, int, int]
 # method, path and JSON body (or None) to the decoded JSON answer.
 Api = Callable[[str, str, Mapping[str, object] | None], Any]
+Download = Callable[[str], bytes]
 
 
 def version(release: Release) -> Version | None:
@@ -38,48 +45,51 @@ def version(release: Release) -> Version | None:
     return int(match.group(1)), int(match.group(2)), int(match.group(3))
 
 
-def published(release: Release) -> datetime.datetime | None:
-    value = release.get("published_at")
+def moment(value: object) -> datetime.datetime | None:
     return datetime.datetime.fromisoformat(value) if isinstance(value, str) else None
 
 
-def signed(release: Release) -> bool:
+def signed_files(release: Release) -> dict[str, Mapping[str, Any]]:
+    """The release's release.json and its signature bundle, by name; empty unless it has both."""
     assets = release.get("assets")
-    names = {
-        asset.get("name")
+    found = {
+        str(asset.get("name")): asset
         for asset in (assets if isinstance(assets, list) else [])
-        if isinstance(asset, Mapping)
+        if isinstance(asset, Mapping) and asset.get("name") in (MANIFEST, BUNDLE)
     }
-    return SIGNED_FILES <= names
+    return found if sorted(found) == sorted((MANIFEST, BUNDLE)) else {}
+
+
+def on_pilot_since(release: Release) -> datetime.datetime | None:
+    """When the pilot could first take the release: the later of its publication and the upload
+    of its signed files. A re-run of the Release workflow uploads them again, and so restarts
+    the 3 days."""
+    files = signed_files(release)
+    times = [moment(release.get("published_at"))]
+    times += [moment(asset.get("created_at")) for asset in files.values()]
+    known = [time for time in times if time is not None]
+    if not files or len(known) != len(times):
+        return None
+    return max(known)
 
 
 def choose(releases: Sequence[Release], now: datetime.datetime) -> Release | None:
-    """The pre-release to promote now, if there is one."""
-    public = [
-        found
+    """The release to promote now, if there is one: the pilot's release, if it is still a
+    pre-release and has been the pilot's for 3 days."""
+    candidates = [
+        (found, release)
         for release in releases
         if not release.get("draft")
-        and not release.get("prerelease")
         and (found := version(release)) is not None
+        and signed_files(release)
     ]
-    ready: list[tuple[Version, Release]] = []
-    for release in releases:
-        found, when = version(release), published(release)
-        if (
-            found is not None
-            and when is not None
-            and release.get("prerelease")
-            and not release.get("draft")
-            and signed(release)
-            and when <= now - PILOT_PERIOD
-        ):
-            ready.append((found, release))
-    if not ready:
+    if not candidates:
         return None
-    newest, release = max(ready, key=lambda pair: pair[0])
-    if public and newest <= max(public):
+    _, newest = max(candidates, key=lambda pair: pair[0])
+    since = on_pilot_since(newest)
+    if not newest.get("prerelease") or since is None or since > now - PILOT_PERIOD:
         return None
-    return release
+    return newest
 
 
 def github_api(api_url: str, token: str) -> Api:
@@ -100,6 +110,15 @@ def github_api(api_url: str, token: str) -> Api:
     return call
 
 
+def download(url: str) -> bytes:
+    """A release file, from its public address: no token goes with it."""
+    if not url.startswith("https://"):
+        raise release_images.ReleaseError(f"Refusing to download {url}.")
+    with urllib.request.urlopen(url, timeout=30) as response:
+        data: bytes = response.read()
+        return data
+
+
 def list_releases(api: Api, repository: str) -> list[Release]:
     releases: list[Release] = []
     page = 1
@@ -113,14 +132,31 @@ def list_releases(api: Api, repository: str) -> list[Release]:
         page += 1
 
 
+def check_signed_files(release: Release, fetch: Download, shell: release_images.Shell) -> None:
+    """Check with cosign, as an install would, that the Release workflow signed the release's
+    release.json for its tag."""
+    files = signed_files(release)
+    with tempfile.TemporaryDirectory() as folder:
+        paths = {name: pathlib.Path(folder) / name for name in (MANIFEST, BUNDLE)}
+        for name, path in paths.items():
+            path.write_bytes(fetch(str(files[name]["browser_download_url"])))
+        release_images.check_signatures(
+            paths[MANIFEST], paths[BUNDLE], str(release["tag_name"]), images=False, shell=shell
+        )
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
     api: Api | None = None,
+    fetch: Download = download,
+    shell: release_images.Shell | None = None,
     now: datetime.datetime | None = None,
 ) -> int:
-    parser = argparse.ArgumentParser(description="Promote a release to the public channel.")
-    parser.add_argument("--dry-run", action="store_true", help="say what would happen, only")
+    parser = argparse.ArgumentParser(
+        description="Promote the pilot's release to the public channel."
+    )
+    parser.add_argument("--dry-run", action="store_true", help="check, but change nothing")
     args = parser.parse_args(argv)
     repository = os.environ["GITHUB_REPOSITORY"]
     if api is None:
@@ -128,11 +164,14 @@ def main(
         api = github_api(api_url, os.environ["GH_TOKEN"])
     release = choose(list_releases(api, repository), now or datetime.datetime.now(datetime.UTC))
     if release is None:
-        print(
-            "Nothing to promote: no signed pre-release newer than the public release is 3 days old."
-        )
+        print("Nothing to promote: the pilot's release is public already, or not 3 days old.")
         return 0
     tag = release["tag_name"]
+    try:
+        check_signed_files(release, fetch, shell or release_images.Shell())
+    except release_images.ReleaseError as error:
+        print(f"error: {tag} stays on the pilot channel: {error}", file=sys.stderr)
+        return 1
     if args.dry_run:
         print(f"Would promote {tag} to the public channel.")
         return 0
