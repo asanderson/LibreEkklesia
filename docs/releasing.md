@@ -27,8 +27,8 @@ A release tag is what gets images signed for every install, so only the owner ca
    git push release v0.1.0
    ```
 
-3. On GitHub, open Releases, choose "Draft a new release", pick the existing tag `v0.1.0`, add a title and notes, and publish. Never publish a draft release you didn't write.
-4. The Release workflow runs for about a quarter of an hour. It checks that the tag points into `main`, makes the release a pre-release, builds the images twice and compares them, pushes and signs them, checks the signatures as an install would, and attaches `release.json`, its signature and the bills of materials.
+3. On GitHub, open Releases, choose "Draft a new release", pick the existing tag `v0.1.0`, add a title and notes, tick "Set as a pre-release", and publish. Never publish a draft release you didn't write.
+4. The Release workflow runs for about a quarter of an hour. It makes the release a pre-release, checks that the tag points into `main`, builds the images twice and compares them, pushes and signs them, checks the signatures as an install would, attaches `release.json`, its signature and the bills of materials, and marks the pre-releases it replaces.
 
 If the workflow fails, installs see nothing, because they act only on releases with a signed `release.json`. Re-run it for a passing fault, such as a network error. Otherwise pull the release (below), fix the cause on `main` and release the next patch version: a release always runs the workflow from its own tagged commit.
 
@@ -39,9 +39,9 @@ The first release stops at "Check that installs can pull the images without sign
 - **Pilot:** the newest release with a signed `release.json`. The pilot install follows it.
 - **Public:** the release GitHub marks as latest. Every other install follows it.
 
-The Promote workflow runs daily. Once the pilot's release has carried its signed files for 3 days and is still a pre-release, it checks the signature on `release.json` and makes the release a full release and the latest one. Only the pilot's newest release goes public (owner, 10 December 2026): a pre-release that a newer one replaced before its 3 days were up never does, so releases less than 3 days apart hold the public channel back. A re-run of the Release workflow attaches the files again and restarts the 3 days.
+The Promote workflow runs daily. Once the pilot's release has carried its signed files for 3 days and is still a pre-release, it checks the signature on `release.json` and that its commit is on `main`, and makes the release a full release and the latest one. Only the pilot's newest release goes public (owner, 10 December 2026): when a release's files are attached, the Release workflow marks every older pre-release with a `superseded.json` file, and a marked release never goes public. So releases less than 3 days apart hold the public channel back. A re-run of the Release workflow attaches the files again and restarts the 3 days.
 
-- **Pull a release** before it goes public: delete the release on GitHub (Releases, the release, Delete), then its tag with the release key (`git push release --delete v0.1.0`, and `git tag -d v0.1.0` locally). Both go, because anyone who can edit releases could otherwise publish the tag again. The pilot may already run the pulled version, so release a fixed one with the next number.
+- **Pull a release** before it goes public: delete the release on GitHub (Releases, the release, Delete), then its tag with the release key (`git push release --delete v0.1.0`, and `git tag -d v0.1.0` locally). Both go, because anyone who can edit releases could otherwise publish the tag again. The release it replaced stays marked, so the public channel waits for the next release. The pilot may already run the pulled version, so release a fixed one with the next number.
 - **Rush a release,** such as an urgent security fix: once the Release workflow has finished, edit the release, untick "Set as a pre-release" and tick "Set as the latest release".
 
 Keep GitHub's immutable releases setting off: the workflow attaches its files after the release is published.
@@ -49,7 +49,7 @@ Keep GitHub's immutable releases setting off: the workflow attaches its files af
 ## What the pipeline guarantees, and what it doesn't
 
 - **Reproducible images.** Every pull request builds both images twice, on separate runners one after the other, and the "Reproducible images" check fails unless the digests agree. The builds use the committed files of HEAD, the BuildKit pinned in `.github/release/buildkit.Dockerfile`, timestamps from the commit (`SOURCE_DATE_EPOCH`) and no provenance attestation, which records when a build ran. A release publishes its first build's images only after checking them against its second build.
-- **Isolation.** The build jobs can only read the repository, and the browser app's build runs without network. Two jobs may write, and only for a published release: one marks the release as a pre-release, and `Sign and publish` pushes packages, signs through Sigstore and attaches files. Neither builds anything or runs a dependency's code. No job holds a long-lived secret: the registry and GitHub accept the workflow's own short-lived token, and Sigstore its OIDC token.
+- **Isolation.** The build jobs can only read the repository, and the browser app's build runs without network. Two jobs may write, and only for a published release: one makes the release a pre-release, and `Sign and publish` pushes packages, signs through Sigstore, attaches files and marks the pre-releases the release replaces. Neither builds anything or runs a dependency's code. No job holds a long-lived secret: the registry and GitHub accept the workflow's own short-lived token, and Sigstore its OIDC token.
 - **Signatures.** cosign signs each image by digest and `release.json` without stored keys. Each signature's certificate names the workflow file, the repository, the tag and the commit it ran for, and Sigstore's public transparency log records it.
 - **Limits.** A compromised dependency would run the same way in both builds, so their digests would still agree: pins, hashes and the 7-day delay are the defence there. Both builds also share GitHub's runners and the pinned BuildKit; a rebuild on another machine (below) is the check against those. The registry's version tags, such as `:0.1.0`, can be moved by any workflow in this repository that asks to write packages, so installs and checks always pull by the digests in `release.json`.
 
@@ -114,8 +114,8 @@ What P0-14's updater builds on. GitHub's release flags are unsigned hints: anyon
      IdentitiesOnly yes
    ```
 
-   and, in your clone, `git remote add release libreekklesia-release:asanderson/LibreEkklesia.git`.
-2. **Tag ruleset.** In the repository's settings, Rules, Rulesets, add a tag ruleset named "Release tags": enforcement Active, target tags matching `v*`, rules "Restrict creations", "Restrict updates" and "Restrict deletions", and "Deploy keys" as the only entry in the bypass list. Then try to publish a release with a new tag from GitHub's form: it must be refused.
+   and, in your clone, `git remote add release libreekklesia-release:asanderson/LibreEkklesia.git`. Keep it the repository's only deploy key with write access, since the ruleset lets every such key through, and don't add it to an SSH agent, which on Windows keeps keys across restarts. A key on a hardware security key (`ssh-keygen -t ed25519-sk`, a touch per push) is stronger, if GitHub accepts it as a deploy key.
+2. **Tag ruleset.** In the repository's settings, Rules, Rulesets, add a tag ruleset named "Release tags": enforcement Active, target tags matching `v*`, rules "Restrict creations", "Restrict updates" and "Restrict deletions", and "Deploy keys" as the only entry in the bypass list. Then try to publish a release with a new tag from GitHub's form: it must be refused. Also check that `git ls-remote --tags origin 'v*'` prints nothing: a `v` tag made before the ruleset could still get a release.
 3. **Required check.** Add "Reproducible images" to the `main` ruleset's required checks.
 4. **Scheduled runs.** GitHub turns off scheduled workflows in a repository without activity for 60 days. If the Promote workflow is off, turn it back on in the Actions tab.
 

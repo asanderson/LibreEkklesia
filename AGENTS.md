@@ -28,7 +28,7 @@ When a task seems to need a different decision, stop and ask the owner. Decision
 - Pages load only from the site's own origin.
 - The security-reviewer agent approves every change to sign-in, sessions, permissions, people data, backups or the updater. Builders get their work reviewed by another agent.
 - Secrets and personal email addresses stay out of the repository. Security reports go through `SECURITY.md`.
-- Agents never create, move or delete tags or releases: the owner cuts releases with a key agents don't have (`docs/releasing.md`).
+- Agents never create, edit, move or delete tags or releases: the owner cuts releases with a key agents don't have, and a release's flags are its channel (`docs/releasing.md`).
 - Work outside the MVP rows or behind the outer wall (`docs/scope-decisions.md`, sections 3 and 6) waits for an owner decision.
 
 ## Commands
