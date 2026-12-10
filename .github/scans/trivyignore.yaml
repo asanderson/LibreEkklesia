@@ -37,6 +37,17 @@ vulnerabilities:
       - pkg:deb/debian/libzstd1
     statement: Debian's libzstd, unused by the app; waits for a Python image with the fix
     expired_at: 2026-12-31
+  # glibc's handling of the OUTPUT_CHARSET environment variable in setuid programs (Trivy: a
+  # privilege escalation in AT_SECURE programs). Every container runs with no-new-privileges and
+  # no capabilities, so a setuid program gains nothing, and the environment comes from
+  # compose.yaml, never from visitors. The fix (Debian's 2.41-12+deb13u6) isn't in any
+  # python:3.13.18-slim-trixie image yet: the newest is the 24 November rebuild, pinned.
+  - id: CVE-2026-136270
+    purls:
+      - pkg:deb/debian/libc-bin
+      - pkg:deb/debian/libc6
+    statement: glibc's OUTPUT_CHARSET in setuid programs; containers run with no-new-privileges; waits for a Python image with the fix
+    expired_at: 2026-12-31
   # BusyBox's HTTP daemon (the advisory is about its document root). The Caddy image carries
   # BusyBox as its shell and small tools and never runs that daemon. The fix (Alpine's 1.37.0-r32)
   # isn't in any caddy:2.11.9-alpine image yet.
