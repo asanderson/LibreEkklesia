@@ -4,12 +4,14 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import pathlib
+import subprocess
 import tarfile
 import tempfile
 import unittest
 from collections.abc import Sequence
-from typing import cast
+from typing import Any, cast
 
 import release_images
 from release_images import ReleaseError
@@ -36,12 +38,28 @@ def oci_archive(
         for name, data in (
             ("oci-layout", b'{"imageLayoutVersion": "1.0.0"}'),
             ("index.json", index),
-            (f"blobs/sha256/{digest.removeprefix('sha256:')}", manifest if blob is None else blob),
+            (
+                f"blobs/sha256/{digest.removeprefix('sha256:')}",
+                manifest if blob is None else blob,
+            ),
         ):
             member = tarfile.TarInfo(name)
             member.size = len(data)
             archive.addfile(member, io.BytesIO(data))
     return digest
+
+
+def source_archive(path: pathlib.Path) -> None:
+    """What git archive writes: a folder and a file, with the modes tar.umask=0022 gives."""
+    with tarfile.open(path, "w") as archive:
+        folder = tarfile.TarInfo("deploy")
+        folder.type = tarfile.DIRTYPE
+        folder.mode = 0o755
+        archive.addfile(folder)
+        data = b"FROM scratch\n"
+        member = tarfile.TarInfo("deploy/web.Dockerfile")
+        member.size, member.mode = len(data), 0o644
+        archive.addfile(member, io.BytesIO(data))
 
 
 def spdx(*packages: str) -> bytes:
@@ -55,18 +73,27 @@ DIGESTS = {"web": "sha256:" + "a" * 64, "caddy": "sha256:" + "b" * 64}
 
 
 class FakeShell(release_images.Shell):
-    """Records commands; a build writes an archive whose manifest depends on the build's input."""
+    """Records commands, and does what the real ones would do to files."""
 
-    def __init__(self, *, builder_exists: bool = False) -> None:
+    def __init__(
+        self, *, builder_exists: bool = False, fail_on: str = "", pushed: str | None = None
+    ) -> None:
         self.commands: list[list[str]] = []
         self.builder_exists = builder_exists
+        self.fail_on = fail_on  # a command whose text contains this fails
+        self.pushed = pushed  # the digest the registry reports, if not the archive's
 
     def output(self, command: Sequence[str]) -> str:
         self.commands.append(list(command))
+        if self.fail_on and self.fail_on in " ".join(command):
+            raise subprocess.CalledProcessError(1, list(command))
         if command[:3] == ["git", "log", "-1"]:
             return "1765000000\n"
         if command[:2] == ["git", "rev-parse"]:
             return f"{COMMIT}\n"
+        if "archive" in command:
+            output = next(part for part in command if part.startswith("--output="))
+            source_archive(pathlib.Path(output.removeprefix("--output=")))
         if command[:3] == ["docker", "buildx", "build"]:
             output = command[command.index("--output") + 1]
             dest = output.split("dest=", 1)[1].split(",", 1)[0]
@@ -74,7 +101,7 @@ class FakeShell(release_images.Shell):
         if command[0] == "skopeo":
             digest_file = pathlib.Path(command[command.index("--digestfile") + 1])
             archive = pathlib.Path(command[-2].removeprefix("oci-archive:"))
-            digest_file.write_text(release_images.archive_digest(archive) + "\n")
+            digest_file.write_text((self.pushed or release_images.archive_digest(archive)) + "\n")
         return ""
 
     def succeeds(self, command: Sequence[str]) -> bool:
@@ -88,7 +115,13 @@ class BuildCommandTest(unittest.TestCase):
     def command(
         self, image: release_images.Image, version: str | None = None, source_url: str | None = None
     ) -> list[str]:
-        build = release_images.Build(1765000000, COMMIT, version=version, source_url=source_url)
+        build = release_images.Build(
+            pathlib.Path("/build/source"),
+            1765000000,
+            COMMIT,
+            version=version,
+            source_url=source_url,
+        )
         return release_images.build_command(image, pathlib.Path("/out/x.tar"), build)
 
     def test_the_build_is_reproducible(self) -> None:
@@ -98,7 +131,13 @@ class BuildCommandTest(unittest.TestCase):
         self.assertEqual(command[command.index("--sbom") + 1], "false")
         self.assertIn("type=oci,dest=/out/x.tar,rewrite-timestamp=true", command)
         self.assertEqual(command[command.index("--builder") + 1], release_images.BUILDER)
-        self.assertEqual(command[-1], ".")
+
+    def test_the_build_reads_the_exported_commit(self) -> None:
+        command = self.command(self.WEB)
+        self.assertEqual(command[-1], "/build/source")
+        self.assertEqual(
+            command[command.index("--file") + 1], "/build/source/deploy/web.Dockerfile"
+        )
 
     def test_labels_come_from_the_commit(self) -> None:
         command = self.command(self.WEB, version="0.1.0")
@@ -106,18 +145,17 @@ class BuildCommandTest(unittest.TestCase):
         self.assertIn(f"org.opencontainers.image.revision={COMMIT}", command)
         self.assertIn("org.opencontainers.image.version=0.1.0", command)
         self.assertIn(f"org.opencontainers.image.source={release_images.SOURCE}", command)
-        self.assertNotIn("org.opencontainers.image.version=0.1.0", " ".join(self.command(self.WEB)))
+        self.assertNotIn("org.opencontainers.image.version=0.1.0", self.command(self.WEB))
 
     def test_only_the_caddy_image_takes_the_source_address(self) -> None:
-        url = "https://github.com/asanderson/LibreEkklesia/tree/v0.1.0"
+        url = f"https://github.com/asanderson/LibreEkklesia/tree/{COMMIT}"
         self.assertIn(f"VITE_SOURCE_URL={url}", self.command(self.CADDY, source_url=url))
         self.assertNotIn("VITE_SOURCE_URL", " ".join(self.command(self.WEB, source_url=url)))
         self.assertNotIn("VITE_SOURCE_URL", " ".join(self.command(self.CADDY)))
 
     def test_the_web_image_stops_at_its_runtime_stage(self) -> None:
-        self.assertEqual(
-            self.command(self.WEB)[self.command(self.WEB).index("--target") + 1], "runtime"
-        )
+        command = self.command(self.WEB)
+        self.assertEqual(command[command.index("--target") + 1], "runtime")
         self.assertNotIn("--target", self.command(self.CADDY))
 
 
@@ -129,6 +167,27 @@ class BuildKitPinTest(unittest.TestCase):
     def test_a_tag_alone_is_refused(self) -> None:
         with self.assertRaises(ReleaseError):
             release_images.buildkit_image("FROM moby/buildkit:v0.35.1 AS buildkit\n")
+
+
+class ExportTest(unittest.TestCase):
+    def test_modes_come_from_the_archive_not_the_umask(self) -> None:
+        old = os.umask(0o002)
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                source = release_images.export_head(FakeShell(), pathlib.Path(folder))
+                self.assertEqual((source / "deploy").stat().st_mode & 0o777, 0o755)
+                self.assertEqual((source / "deploy/web.Dockerfile").stat().st_mode & 0o777, 0o644)
+        finally:
+            os.umask(old)
+
+    def test_git_exports_the_commit_without_line_end_or_mode_settings(self) -> None:
+        shell = FakeShell()
+        with tempfile.TemporaryDirectory() as folder:
+            release_images.export_head(shell, pathlib.Path(folder))
+        (command,) = shell.commands
+        self.assertEqual(command[-1], "HEAD")
+        self.assertIn("core.autocrlf=false", command)
+        self.assertIn("tar.umask=0022", command)
 
 
 class ArchiveDigestTest(unittest.TestCase):
@@ -161,10 +220,9 @@ class ArchiveDigestTest(unittest.TestCase):
 
 class DigestsTest(unittest.TestCase):
     def test_differences_are_named(self) -> None:
-        first = {"web": "sha256:" + "a" * 64, "caddy": "sha256:" + "b" * 64}
-        second = {"web": "sha256:" + "a" * 64, "caddy": "sha256:" + "c" * 64}
-        self.assertEqual(release_images.differences(first, first), [])
-        (found,) = release_images.differences(first, second)
+        second = {**DIGESTS, "caddy": "sha256:" + "c" * 64}
+        self.assertEqual(release_images.differences(DIGESTS, DIGESTS), [])
+        (found,) = release_images.differences(DIGESTS, second)
         self.assertTrue(found.startswith("caddy: "))
 
     def test_a_digests_file_must_name_every_image(self) -> None:
@@ -177,20 +235,30 @@ class DigestsTest(unittest.TestCase):
             with self.assertRaises(ReleaseError):
                 release_images.read_digests(path)
 
+    def test_archives_that_differ_from_the_digests_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            images = pathlib.Path(folder)
+            found = {name: oci_archive(images / f"{name}.tar", name.encode()) for name in DIGESTS}
+            release_images.verify(images, found)
+            with self.assertRaisesRegex(ReleaseError, "^caddy.tar has "):
+                release_images.verify(images, {**found, "caddy": "sha256:" + "f" * 64})
+
 
 class BuildTest(unittest.TestCase):
-    def test_both_images_are_built_in_a_new_pinned_builder(self) -> None:
+    def test_both_images_are_built_from_the_commit_in_a_new_pinned_builder(self) -> None:
         shell = FakeShell(builder_exists=True)
         with tempfile.TemporaryDirectory() as folder:
             out = pathlib.Path(folder)
-            digests = release_images.build(out, version="0.1.0", source_url=None, shell=shell)
+            digests = release_images.build(out, version="0.1.0", shell=shell)
             self.assertEqual(release_images.read_digests(out / "digests.json"), digests)
         steps = [" ".join(command[:3]) for command in shell.commands]
         self.assertEqual(
             steps,
             [
+                "git status --porcelain",
                 "git log -1",
                 "git rev-parse HEAD",
+                "git -c core.autocrlf=false",
                 "docker buildx inspect",
                 "docker buildx rm",
                 "docker buildx create",
@@ -199,16 +267,27 @@ class BuildTest(unittest.TestCase):
                 "docker buildx rm",
             ],
         )
-        create = shell.commands[4]
-        self.assertIn(
-            "image=" + release_images.buildkit_image(release_images.BUILDKIT_PIN.read_text()),
-            create,
-        )
+        create = shell.commands[6]
+        pin = release_images.buildkit_image(release_images.BUILDKIT_PIN.read_text())
+        self.assertIn(f"image={pin}", create)
+        web, caddy = shell.commands[7], shell.commands[8]
+        source = f"VITE_SOURCE_URL=https://github.com/asanderson/LibreEkklesia/tree/{COMMIT}"
+        self.assertIn(source, caddy)
+        self.assertNotIn(source, web)
+
+    def test_the_builder_goes_even_when_a_build_fails(self) -> None:
+        shell = FakeShell(fail_on="deploy/caddy.Dockerfile")
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            release_images.build(pathlib.Path(folder), version=None, shell=shell)
+        self.assertEqual(shell.commands[-1], ["docker", "buildx", "rm", release_images.BUILDER])
 
     def test_a_version_that_is_not_semver_is_refused_before_building(self) -> None:
         shell = FakeShell()
         with tempfile.TemporaryDirectory() as folder, self.assertRaises(ReleaseError):
-            release_images.build(pathlib.Path(folder), version="v0.1", source_url=None, shell=shell)
+            release_images.build(pathlib.Path(folder), version="v0.1", shell=shell)
         self.assertEqual(shell.commands, [])
 
 
@@ -224,13 +303,14 @@ class ManifestTest(unittest.TestCase):
         )
         self.assertEqual(manifest["tag"], "v0.1.0")
         self.assertEqual(
-            manifest["source"], "https://github.com/asanderson/LibreEkklesia/tree/v0.1.0"
+            manifest["source"], f"https://github.com/asanderson/LibreEkklesia/tree/{COMMIT}"
         )
         sboms = cast(dict[str, str], manifest["sboms"])
         self.assertEqual(sorted(sboms), sorted(release_images.SBOMS))
         self.assertEqual(
             sboms["web.spdx.json"], "sha256:" + hashlib.sha256(SBOMS["web.spdx.json"]).hexdigest()
         )
+        self.assertEqual(release_images.check_manifest(manifest), manifest)
 
     def test_bad_input_is_refused(self) -> None:
         for version, commit, sboms in (
@@ -244,50 +324,126 @@ class ManifestTest(unittest.TestCase):
             with self.subTest(version=version, commit=commit), self.assertRaises(ReleaseError):
                 release_images.release_manifest(version, commit, DIGESTS, sboms)
 
+    def test_a_release_json_of_another_shape_is_refused(self) -> None:
+        good = release_images.release_manifest("0.1.0", COMMIT, DIGESTS, SBOMS)
+        images = cast(dict[str, str], good["images"])
+        for change in (
+            {"tag": "v0.2.0"},
+            {"source": "https://example.org/fork"},
+            {"schema": 2},
+            {"images": {**images, "web": "ghcr.io/someone/else@" + DIGESTS["web"]}},
+            {"images": {**images, "caddy": "ghcr.io/asanderson/libreekklesia-caddy:0.1.0"}},
+        ):
+            with self.subTest(change=change), self.assertRaises(ReleaseError):
+                release_images.check_manifest({**good, **change})
+
+
+class SignatureTest(unittest.TestCase):
+    def test_the_identity_names_the_workflow_the_release_and_the_repository(self) -> None:
+        options = release_images.identity("v0.1.0", COMMIT)
+        pairs = dict(zip(options[::2], options[1::2], strict=True))
+        self.assertEqual(
+            pairs,
+            {
+                "--certificate-identity": "https://github.com/asanderson/LibreEkklesia"
+                "/.github/workflows/release.yml@refs/tags/v0.1.0",
+                "--certificate-oidc-issuer": "https://token.actions.githubusercontent.com",
+                "--certificate-github-workflow-trigger": "release",
+                "--certificate-github-workflow-repository": "asanderson/LibreEkklesia",
+                "--certificate-github-workflow-ref": "refs/tags/v0.1.0",
+                "--certificate-github-workflow-sha": COMMIT,
+            },
+        )
+        with self.assertRaises(ReleaseError):
+            release_images.identity("0.1.0")
+
+    def test_the_documented_check_uses_every_identity_option(self) -> None:
+        docs = (release_images.ROOT / "docs" / "releasing.md").read_text()
+        for option in release_images.identity("v1.2.3")[::2]:
+            self.assertTrue(option in docs, f"docs/releasing.md's check lacks {option}")
+
+    def test_no_other_workflow_can_call_the_release_workflow(self) -> None:
+        workflow = (release_images.ROOT / release_images.WORKFLOW).read_text()
+        self.assertNotIn("workflow_call", workflow)
+
+    def check(self, shell: FakeShell, tag: str = "v0.1.0", *, images: bool) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "release.json"
+            release_images.write_json(
+                path, release_images.release_manifest("0.1.0", COMMIT, DIGESTS, SBOMS)
+            )
+            return release_images.check_signatures(
+                path, pathlib.Path(folder) / "bundle", tag, images=images, shell=shell
+            )
+
+    def test_release_json_and_each_image_are_checked_for_the_tag_and_commit(self) -> None:
+        shell = FakeShell()
+        self.check(shell, images=True)
+        self.assertEqual(
+            [command[:2] for command in shell.commands],
+            [["cosign", "verify-blob"], ["cosign", "verify"], ["cosign", "verify"]],
+        )
+        for command in shell.commands:
+            self.assertIn(COMMIT, command)
+            self.assertIn("refs/tags/v0.1.0", command)
+
+    def test_a_release_json_for_another_tag_is_refused(self) -> None:
+        with self.assertRaisesRegex(ReleaseError, "is for v0.1.0, not v0.2.0"):
+            self.check(FakeShell(), "v0.2.0", images=False)
+
+    def test_a_failed_cosign_check_is_an_error(self) -> None:
+        with self.assertRaisesRegex(ReleaseError, "cosign could not verify"):
+            self.check(FakeShell(fail_on="verify-blob"), images=False)
+
 
 class PushTest(unittest.TestCase):
-    def test_each_archive_is_pushed_under_the_version_and_its_digest_checked(self) -> None:
-        shell = FakeShell()
-        with tempfile.TemporaryDirectory() as folder:
-            images = pathlib.Path(folder)
-            digests = {
-                name: oci_archive(images / f"{name}.tar", name.encode())
-                for name in release_images.NAMES
-            }
-            manifest = release_images.release_manifest("0.1.0", COMMIT, digests, SBOMS)
-            with contextlib.redirect_stdout(io.StringIO()):
-                release_images.push(images, manifest, shell)
-            pushes = [command for command in shell.commands if command[0] == "skopeo"]
-            self.assertEqual(
-                [command[-1] for command in pushes],
-                [
-                    "docker://ghcr.io/asanderson/libreekklesia-web:0.1.0",
-                    "docker://ghcr.io/asanderson/libreekklesia-caddy:0.1.0",
-                ],
-            )
-            self.assertTrue(all("--preserve-digests" in command for command in pushes))
+    def setUp(self) -> None:
+        self.folder = tempfile.TemporaryDirectory()
+        self.images = pathlib.Path(self.folder.name)
+        self.digests = {
+            name: oci_archive(self.images / f"{name}.tar", name.encode())
+            for name in release_images.NAMES
+        }
+        self.manifest = release_images.release_manifest("0.1.0", COMMIT, self.digests, SBOMS)
 
-            other = {**digests, "caddy": "sha256:" + "f" * 64}
-            wrong = release_images.release_manifest("0.1.0", COMMIT, other, SBOMS)
-            shell.commands.clear()
-            with self.assertRaisesRegex(ReleaseError, "caddy.tar is not the image"):
-                release_images.push(images, wrong, shell)
-            self.assertEqual(shell.commands, [], "nothing is pushed when one archive is wrong")
+    def tearDown(self) -> None:
+        self.folder.cleanup()
+
+    def test_each_archive_is_pushed_under_the_version(self) -> None:
+        shell = FakeShell()
+        with contextlib.redirect_stdout(io.StringIO()):
+            release_images.push(self.images, self.manifest, shell)
+        pushes = [command for command in shell.commands if command[0] == "skopeo"]
+        self.assertEqual(
+            [command[-1] for command in pushes],
+            [
+                "docker://ghcr.io/asanderson/libreekklesia-web:0.1.0",
+                "docker://ghcr.io/asanderson/libreekklesia-caddy:0.1.0",
+            ],
+        )
+        self.assertTrue(all("--preserve-digests" in command for command in pushes))
+
+    def test_nothing_is_pushed_when_an_archive_is_not_the_named_image(self) -> None:
+        shell = FakeShell()
+        other = {**self.digests, "caddy": "sha256:" + "f" * 64}
+        wrong = release_images.release_manifest("0.1.0", COMMIT, other, SBOMS)
+        with self.assertRaisesRegex(ReleaseError, "caddy.tar is not the image"):
+            release_images.push(self.images, wrong, shell)
+        self.assertEqual(shell.commands, [])
+
+    def test_a_registry_that_reports_another_digest_is_an_error(self) -> None:
+        shell = FakeShell(pushed="sha256:" + "e" * 64)
+        with self.assertRaisesRegex(ReleaseError, "The registry has web as sha256:eee"):
+            release_images.push(self.images, self.manifest, shell)
 
 
 class MainTest(unittest.TestCase):
     def test_compare_fails_when_the_builds_differ(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            first, second = (
-                pathlib.Path(folder) / "first.json",
-                pathlib.Path(folder) / "second.json",
-            )
-            first.write_text(
-                json.dumps({"web": "sha256:" + "a" * 64, "caddy": "sha256:" + "b" * 64})
-            )
-            second.write_text(
-                json.dumps({"web": "sha256:" + "a" * 64, "caddy": "sha256:" + "c" * 64})
-            )
+            first = pathlib.Path(folder) / "first.json"
+            second = pathlib.Path(folder) / "second.json"
+            first.write_text(json.dumps(DIGESTS))
+            second.write_text(json.dumps({**DIGESTS, "caddy": "sha256:" + "c" * 64}))
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(release_images.main(["compare", str(first), str(first)]), 0)
             with contextlib.redirect_stderr(io.StringIO()) as errors:

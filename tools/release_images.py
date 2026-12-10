@@ -1,18 +1,22 @@
-"""Build the release images reproducibly, and describe and publish a release (docs/releasing.md).
+"""Build the release images reproducibly, and describe, publish and check a release.
 
-- build: builds the web and Caddy images in the BuildKit pinned in
-  .github/release/buildkit.Dockerfile, saves each as an OCI archive and writes their digests to
-  digests.json. Every timestamp in the images comes from the commit (SOURCE_DATE_EPOCH), and no
-  provenance attestation, which records when the build ran, is added. So two builds of one
-  commit give the same digests.
+docs/releasing.md explains releases. Subcommands:
+
+- build: builds the web and Caddy images from the committed files of HEAD, in the BuildKit
+  pinned in .github/release/buildkit.Dockerfile, saves each as an OCI archive and writes their
+  digests to digests.json. Every timestamp in the images comes from the commit
+  (SOURCE_DATE_EPOCH), and no provenance attestation, which records when the build ran, is
+  added. So two builds of one commit give the same digests, on any machine.
 - compare: fails unless two digests.json files name the same digests.
 - verify: fails unless the archives in a folder have the digests that a digests.json names.
 - manifest: writes release.json, which names the release's version, commit and source, its
   images by digest and the hashes of its bills of materials. The Release workflow signs it.
 - push: pushes the archives to the GitHub container registry with skopeo, keeping their digests.
+- check-signatures: checks, with cosign 3, that the Release workflow signed release.json, and
+  with --images each image it names, for the release of the given tag.
 
-The Release workflow (.github/workflows/release.yml) runs each of them. Build needs Docker with
-buildx; push needs skopeo, logged in to the registry.
+The Release workflow (.github/workflows/release.yml) runs each of them. Build needs git and
+Docker with buildx; push needs skopeo, logged in to the registry; check-signatures needs cosign.
 """
 
 import argparse
@@ -24,6 +28,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -32,7 +37,10 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILDKIT_PIN = ROOT / ".github" / "release" / "buildkit.Dockerfile"
 BUILDER = "libreekklesia-release"
 PLATFORM = "linux/amd64"
-SOURCE = "https://github.com/asanderson/LibreEkklesia"
+REPOSITORY = "asanderson/LibreEkklesia"
+SOURCE = f"https://github.com/{REPOSITORY}"
+WORKFLOW = ".github/workflows/release.yml"
+OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 REGISTRY = "ghcr.io/asanderson"
 LICENSE = "AGPL-3.0-only"
 MANIFEST_SCHEMA = 1
@@ -109,10 +117,38 @@ def check_version(version: str) -> str:
     return version
 
 
+def identity(tag: str, commit: str | None = None) -> list[str]:
+    """cosign's options that accept only this repository's Release workflow, run for the
+    release of this tag, and from this commit if one is given.
+
+    The repository and ref of the run are checked as well as the workflow's own address, so a
+    run in another repository that calls the workflow could never pass.
+    """
+    if not tag.startswith("v"):
+        raise ReleaseError(f"Release tags look like v1.2.3, not {tag!r}.")
+    check_version(tag.removeprefix("v"))
+    options = [
+        "--certificate-identity",
+        f"{SOURCE}/{WORKFLOW}@refs/tags/{tag}",
+        "--certificate-oidc-issuer",
+        OIDC_ISSUER,
+        "--certificate-github-workflow-trigger",
+        "release",
+        "--certificate-github-workflow-repository",
+        REPOSITORY,
+        "--certificate-github-workflow-ref",
+        f"refs/tags/{tag}",
+    ]
+    if commit:
+        options += ["--certificate-github-workflow-sha", commit]
+    return options
+
+
 @dataclass(frozen=True)
 class Build:
-    """What one build of the images is made from, apart from the files."""
+    """What one build of the images is made from."""
 
+    context: pathlib.Path  # the committed files of HEAD
     epoch: int  # SOURCE_DATE_EPOCH: the commit's time
     revision: str
     version: str | None = None
@@ -139,7 +175,7 @@ def build_command(image: Image, archive: pathlib.Path, build: Build) -> list[str
         "--platform",
         PLATFORM,
         "--file",
-        image.dockerfile,
+        str(build.context / image.dockerfile),
         "--progress",
         "plain",
         # A provenance attestation records when the build ran. The bills of materials come
@@ -158,8 +194,41 @@ def build_command(image: Image, archive: pathlib.Path, build: Build) -> list[str
     for key, value in sorted(labels.items()):
         command += ["--label", f"{key}={value}"]
     # rewrite-timestamp sets every file that the build adds or changes to SOURCE_DATE_EPOCH.
-    command += ["--output", f"type=oci,dest={archive},rewrite-timestamp=true", "."]
+    command += [
+        "--output",
+        f"type=oci,dest={archive},rewrite-timestamp=true",
+        str(build.context),
+    ]
     return command
+
+
+def export_head(shell: Shell, folder: pathlib.Path) -> pathlib.Path:
+    """Write the committed files of HEAD into folder/source; return that folder.
+
+    A working tree's file modes follow the umask, its line ends can follow core.autocrlf, and it
+    can hold files git doesn't track. An export of the commit has none of that, so the build
+    context is the same on every machine.
+    """
+    archive = folder / "source.tar"
+    shell.output(
+        [
+            "git",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "tar.umask=0022",
+            "archive",
+            "--format=tar",
+            f"--output={archive}",
+            "HEAD",
+        ]
+    )
+    source = folder / "source"
+    with tarfile.open(archive) as files:
+        # The "tar" filter keeps the archive's modes for files and folders alike (the "data"
+        # filter would leave folders to the umask) and refuses paths outside the folder.
+        files.extractall(source, filter="tar")
+    return source
 
 
 def read_member(archive: tarfile.TarFile, label: str, name: str) -> bytes:
@@ -217,48 +286,51 @@ def differences(first: Mapping[str, str], second: Mapping[str, str]) -> list[str
     ]
 
 
-def build(
-    out: pathlib.Path,
-    *,
-    version: str | None,
-    source_url: str | None,
-    shell: Shell,
-) -> dict[str, str]:
+def build(out: pathlib.Path, *, version: str | None, shell: Shell) -> dict[str, str]:
+    """Build both images from HEAD into out. A release build (with a version) also points the
+    browser app's source link at the commit, as release.json's source does."""
     if version:
         check_version(version)
-    settings = Build(
-        epoch=int(shell.output(["git", "log", "-1", "--format=%ct"]).strip()),
-        revision=shell.output(["git", "rev-parse", "HEAD"]).strip(),
-        version=version,
-        source_url=source_url,
-    )
+    if shell.output(["git", "status", "--porcelain"]).strip():
+        print("Uncommitted changes are left out: this builds the commit, HEAD.", file=sys.stderr)
+    epoch = int(shell.output(["git", "log", "-1", "--format=%ct"]).strip())
+    revision = shell.output(["git", "rev-parse", "HEAD"]).strip()
     buildkit = buildkit_image(BUILDKIT_PIN.read_text())
-    # A new builder for every run, so no cache from another BuildKit or an earlier build is used.
-    if shell.succeeds(["docker", "buildx", "inspect", BUILDER]):
-        shell.output(["docker", "buildx", "rm", BUILDER])
-    shell.output(
-        [
-            "docker",
-            "buildx",
-            "create",
-            "--name",
-            BUILDER,
-            "--driver",
-            "docker-container",
-            "--driver-opt",
-            f"image={buildkit}",
-            "--bootstrap",
-        ]
-    )
-    try:
-        out.mkdir(parents=True, exist_ok=True)
-        digests: dict[str, str] = {}
-        for image in IMAGES:
-            archive = out / f"{image.name}.tar"
-            shell.output(build_command(image, archive, settings))
-            digests[image.name] = archive_digest(archive)
-    finally:
-        shell.succeeds(["docker", "buildx", "rm", BUILDER])
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as folder:
+        settings = Build(
+            context=export_head(shell, pathlib.Path(folder)),
+            epoch=epoch,
+            revision=revision,
+            version=version,
+            source_url=f"{SOURCE}/tree/{revision}" if version else None,
+        )
+        # A new builder for every run, so no cache from another BuildKit or an earlier build
+        # takes part.
+        if shell.succeeds(["docker", "buildx", "inspect", BUILDER]):
+            shell.output(["docker", "buildx", "rm", BUILDER])
+        shell.output(
+            [
+                "docker",
+                "buildx",
+                "create",
+                "--name",
+                BUILDER,
+                "--driver",
+                "docker-container",
+                "--driver-opt",
+                f"image={buildkit}",
+                "--bootstrap",
+            ]
+        )
+        try:
+            digests: dict[str, str] = {}
+            for image in IMAGES:
+                archive = out / f"{image.name}.tar"
+                shell.output(build_command(image, archive, settings))
+                digests[image.name] = archive_digest(archive)
+        finally:
+            shell.succeeds(["docker", "buildx", "rm", BUILDER])
     write_json(out / "digests.json", digests)
     return digests
 
@@ -313,10 +385,68 @@ def release_manifest(
             name: f"sha256:{hashlib.sha256(data).hexdigest()}" for name, data in sboms.items()
         },
         "schema": MANIFEST_SCHEMA,
-        "source": f"{SOURCE}/tree/v{version}",
+        # The commit, not the tag: the link keeps working if the release is pulled.
+        "source": f"{SOURCE}/tree/{commit}",
         "tag": f"v{version}",
         "version": version,
     }
+
+
+def check_manifest(manifest: Any) -> dict[str, Any]:
+    """Check that release.json has the shape release_manifest gives it; return it."""
+    problem = "release.json doesn't have the expected shape."
+    if not isinstance(manifest, dict) or manifest.get("schema") != MANIFEST_SCHEMA:
+        raise ReleaseError(problem)
+    version, commit = manifest.get("version"), manifest.get("commit")
+    images, sboms = manifest.get("images"), manifest.get("sboms")
+    if (
+        not isinstance(version, str)
+        or VERSION.fullmatch(version) is None
+        or manifest.get("tag") != f"v{version}"
+        or not isinstance(commit, str)
+        or COMMIT.fullmatch(commit) is None
+        or manifest.get("source") != f"{SOURCE}/tree/{commit}"
+        or not isinstance(images, dict)
+        or sorted(images) != sorted(NAMES)
+        or not isinstance(sboms, dict)
+        or sorted(sboms) != sorted(SBOMS)
+        or not all(isinstance(value, str) and DIGEST.fullmatch(value) for value in sboms.values())
+    ):
+        raise ReleaseError(problem)
+    for image in IMAGES:
+        reference = images[image.name]
+        if not isinstance(reference, str) or not reference.startswith(f"{image.repository}@"):
+            raise ReleaseError(problem)
+        if DIGEST.fullmatch(reference.removeprefix(f"{image.repository}@")) is None:
+            raise ReleaseError(problem)
+    return manifest
+
+
+def check_signatures(
+    manifest_path: pathlib.Path,
+    bundle: pathlib.Path,
+    tag: str,
+    *,
+    images: bool,
+    shell: Shell,
+) -> dict[str, Any]:
+    """Check that the Release workflow signed release.json, and the images it names if asked,
+    for the release of this tag and from the commit release.json names; return release.json."""
+    manifest = check_manifest(json.loads(manifest_path.read_text()))
+    if manifest["tag"] != tag:
+        raise ReleaseError(f"release.json is for {manifest['tag']}, not {tag}.")
+    options = identity(tag, manifest["commit"])
+    commands = [["cosign", "verify-blob", *options, "--bundle", str(bundle), str(manifest_path)]]
+    if images:
+        commands += [
+            ["cosign", "verify", *options, reference] for reference in manifest["images"].values()
+        ]
+    for command in commands:
+        try:
+            shell.output(command)
+        except subprocess.CalledProcessError as error:
+            raise ReleaseError(f"cosign could not verify {command[-1]} for {tag}.") from error
+    return manifest
 
 
 def push_command(
@@ -352,15 +482,15 @@ def push(images: pathlib.Path, manifest: Mapping[str, Any], shell: Shell) -> Non
 
 def parser() -> argparse.ArgumentParser:
     main_parser = argparse.ArgumentParser(
-        description="Build the release images reproducibly, and describe and publish a release."
+        description="Build the release images reproducibly, and describe, publish and check a "
+        "release."
     )
     commands = main_parser.add_subparsers(dest="command", required=True)
 
     build_parser = commands.add_parser("build", help="build the images as OCI archives")
     build_parser.add_argument("--out", type=pathlib.Path, required=True)
-    build_parser.add_argument("--version", default="", help="the release's version, if any")
     build_parser.add_argument(
-        "--source-url", default="", help="where the release's source code is, if anywhere"
+        "--version", default="", help="the release's version, for a release build"
     )
 
     compare_parser = commands.add_parser("compare", help="compare two builds' digests")
@@ -381,6 +511,16 @@ def parser() -> argparse.ArgumentParser:
     push_parser = commands.add_parser("push", help="push the archives that release.json names")
     push_parser.add_argument("--images", type=pathlib.Path, required=True)
     push_parser.add_argument("--manifest", type=pathlib.Path, required=True)
+
+    check_parser = commands.add_parser(
+        "check-signatures", help="check release.json's signature (and its images')"
+    )
+    check_parser.add_argument("--tag", required=True)
+    check_parser.add_argument("--manifest", type=pathlib.Path, required=True)
+    check_parser.add_argument("--bundle", type=pathlib.Path, required=True)
+    check_parser.add_argument(
+        "--images", action="store_true", help="check each image's signature too"
+    )
     return main_parser
 
 
@@ -393,12 +533,7 @@ def main(argv: Sequence[str] | None = None, shell: Shell | None = None) -> int:
     shell = shell or Shell()
     try:
         if args.command == "build":
-            digests = build(
-                args.out,
-                version=args.version or None,
-                source_url=args.source_url or None,
-                shell=shell,
-            )
+            digests = build(args.out, version=args.version or None, shell=shell)
             for name, digest in digests.items():
                 print(f"{name}: {digest}")
         elif args.command == "compare":
@@ -415,8 +550,12 @@ def main(argv: Sequence[str] | None = None, shell: Shell | None = None) -> int:
             )
             write_json(args.out, manifest)
             print(args.out.read_text(), end="")
+        elif args.command == "push":
+            push(args.images, check_manifest(json.loads(args.manifest.read_text())), shell)
         else:
-            push(args.images, json.loads(args.manifest.read_text()), shell)
+            check_signatures(args.manifest, args.bundle, args.tag, images=args.images, shell=shell)
+            what = "release.json and its images" if args.images else "release.json"
+            print(f"The Release workflow signed {what} for {args.tag}.")
     except ReleaseError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
