@@ -26,8 +26,10 @@ RUN uv sync --locked --no-dev
 FROM base AS runtime
 # pip comes with the Python image but never runs in this one, and the packages it bundles carry
 # advisories of their own (P0-11's image scan), so it goes. The app user goes straight into
-# /etc/passwd and /etc/group: useradd would also record the day of the build.
+# /etc/passwd and /etc/group, because useradd would also record the day of the build; the grep
+# stops the build if the name or the ID is taken already, as useradd would.
 RUN python -m pip uninstall --yes --root-user-action=ignore pip \
+    && ! grep -qE '^app:|^[^:]*:[^:]*:10001:' /etc/passwd /etc/group \
     && echo "app:x:10001:" >> /etc/group \
     && echo "app:x:10001:10001::/app:/usr/sbin/nologin" >> /etc/passwd \
     && mkdir -p /data/media /data/site \
@@ -42,7 +44,7 @@ COPY --chmod=0555 deploy/web-start.sh ./start.sh
 ENV PATH=/app/.venv/bin:$PATH \
     DJANGO_SETTINGS_MODULE=config.settings.production \
     LIBREEKKLESIA_DATA_DIR=/data
-USER app
+USER 10001:10001
 EXPOSE 8000
 CMD ["./start.sh"]
 
