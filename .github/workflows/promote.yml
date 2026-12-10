@@ -31,8 +31,9 @@ jobs:
       - name: Install cosign
         uses: ./.github/actions/cosign
 
-      # Checks the signature on the release's release.json before it promotes anything.
+      # Checks the signature on the release's release.json, and that its commit is on main,
+      # before it promotes anything.
       - name: Promote the pilot's release once it has been there 3 days
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 tools/promote_release.py
+        run: python3 tools/promote_release.py promote

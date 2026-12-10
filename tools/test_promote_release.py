@@ -67,6 +67,12 @@ class ChooseTest(unittest.TestCase):
             self.chosen(release("v0.1.0", days_ago=8), release("v0.1.1", days_ago=4)), "v0.1.1"
         )
 
+    def test_a_replaced_pre_release_stays_off_the_public_channel_after_a_pull(self) -> None:
+        marked = release("v0.2.0", days_ago=5)
+        marked["assets"].append({"name": promote_release.SUPERSEDED})
+        # v0.2.1 replaced v0.2.0 and was then pulled: v0.2.0 is the newest again, but marked.
+        self.assertIsNone(self.chosen(marked))
+
     def test_unsigned_and_draft_releases_are_not_on_the_pilot(self) -> None:
         failed = release("v0.2.0", days_ago=1, assets=[])
         draft = release("v0.3.0", days_ago=1, draft=True, published_at=None)
@@ -82,13 +88,36 @@ class ChooseTest(unittest.TestCase):
         self.assertIsNone(self.chosen(release("test"), release("v1.2"), release("v01.2.3")))
 
 
+class ReplacedTest(unittest.TestCase):
+    def test_older_unmarked_pre_releases_are_named_oldest_first(self) -> None:
+        marked = release("v0.1.5")
+        marked["assets"].append({"name": promote_release.SUPERSEDED})
+        releases = [
+            release("v0.1.10"),
+            release("v0.1.9"),
+            marked,
+            release("v0.1.0", prerelease=False),
+            release("v0.1.8", draft=True),
+            release("v0.3.0"),
+            release("v0.2.0"),
+        ]
+        self.assertEqual(promote_release.replaced(releases, "v0.2.0"), ["v0.1.9", "v0.1.10"])
+
+    def test_a_tag_that_is_not_a_version_is_refused(self) -> None:
+        with self.assertRaises(release_images.ReleaseError):
+            promote_release.replaced([], "latest")
+
+
 class FakeApi:
-    def __init__(self, releases: list[dict[str, Any]]) -> None:
+    def __init__(self, releases: list[dict[str, Any]], *, on_main: bool = True) -> None:
         self.releases = releases
+        self.status = "ahead" if on_main else "diverged"
         self.calls: list[tuple[str, str, Mapping[str, object] | None]] = []
 
     def __call__(self, method: str, path: str, body: Mapping[str, object] | None) -> Any:
         self.calls.append((method, path, body))
+        if method == "GET" and "/compare/" in path:
+            return {"status": self.status}
         if method == "GET":
             page = int(path.rsplit("page=", 1)[1])
             size = promote_release.PAGE_SIZE
@@ -133,7 +162,11 @@ class MainTest(unittest.TestCase):
             contextlib.redirect_stderr(output),
         ):
             status = promote_release.main(
-                list(argv), api=api, fetch=fetch_for(version), shell=shell or FakeShell(), now=NOW
+                list(argv or ["promote"]),
+                api=api,
+                fetch=fetch_for(version),
+                shell=shell or FakeShell(),
+                now=NOW,
             )
         return status, output.getvalue()
 
@@ -167,18 +200,31 @@ class MainTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("is for v0.1.0, not v0.2.0", output)
 
+    def test_a_release_whose_commit_is_not_on_main_stays_on_the_pilot(self) -> None:
+        api = FakeApi([release("v0.1.0")], on_main=False)
+        status, output = self.run_main(api)
+        self.assertEqual(status, 1)
+        self.assertIn(f"its commit {COMMIT} is not on main", output)
+        self.assertEqual(
+            api.calls[-1][:2], ("GET", f"/repos/asanderson/LibreEkklesia/compare/{COMMIT}...main")
+        )
+
+    def test_replaced_prints_the_tags_to_mark(self) -> None:
+        api = FakeApi([release("v0.1.0"), release("v0.2.0")])
+        self.assertEqual(self.run_main(api, "replaced", "v0.2.0"), (0, "v0.1.0\n"))
+
     def test_a_dry_run_checks_but_changes_nothing(self) -> None:
         api, shell = FakeApi([release("v0.1.0")]), FakeShell()
-        status, output = self.run_main(api, "--dry-run", shell=shell)
+        status, output = self.run_main(api, "promote", "--dry-run", shell=shell)
         self.assertEqual((status, output), (0, "Would promote v0.1.0 to the public channel.\n"))
         self.assertEqual(len(shell.commands), 1)
-        self.assertEqual([call[0] for call in api.calls], ["GET"])
+        self.assertEqual([call[0] for call in api.calls], ["GET", "GET"])
 
     def test_every_page_of_releases_is_read(self) -> None:
         old = [release(f"v0.0.{n}", prerelease=False) for n in range(150)]
         api = FakeApi([*old, release("v0.1.0", id=7)])
         self.assertEqual(self.run_main(api)[0], 0)
-        self.assertEqual([call[0] for call in api.calls], ["GET", "GET", "PATCH"])
+        self.assertEqual([call[0] for call in api.calls], ["GET", "GET", "GET", "PATCH"])
 
     def test_nothing_to_promote_is_said_plainly(self) -> None:
         api = FakeApi([release("v0.1.0", days_ago=1)])
