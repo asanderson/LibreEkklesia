@@ -70,6 +70,8 @@ jobs:
     permissions:
       contents: read
     strategy:
+      # One after the other, so that a build time leaking into an image shows up as a difference.
+      max-parallel: 1
       matrix:
         build: [first, second]
     steps:
