@@ -12,6 +12,9 @@
   earlier, so neither the deploy images, the CI scanners nor the release's BuildKit can change
   under a tag.
 
+- cosign: the installer (deploy/install.py) downloads the same release, with the same hash, as
+  the workflows do (.github/actions/cosign/action.yml).
+
 The Checks workflow runs this. Exit 1 when any pair disagrees.
 """
 
@@ -70,6 +73,26 @@ def python_problem(dockerfile: str, python_version: str) -> str | None:
     return None
 
 
+def cosign_problem(action: str, installer: str) -> str | None:
+    pins = []
+    for text, pattern in (
+        (action, r"^\s*COSIGN_{}: (\S+)$"),
+        (installer, r'^COSIGN_{} = "(\S+)"$'),
+    ):
+        found = [
+            re.search(pattern.format(name), text, re.MULTILINE) for name in ("VERSION", "SHA256")
+        ]
+        if None in found:
+            return "cosign: the workflows' action or deploy/install.py pins no version and hash."
+        pins.append(tuple(match.group(1) for match in found if match))
+    if pins[0] != pins[1]:
+        return (
+            f"cosign: the workflows install {' '.join(pins[0])}, but deploy/install.py "
+            f"downloads {' '.join(pins[1])}."
+        )
+    return None
+
+
 # A registry path, a tag, and a sha256 digest: the tag for Dependabot and readers, the digest
 # for what runs.
 DIGEST_PIN = re.compile(r"[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}")
@@ -123,6 +146,10 @@ def main() -> int:
                 (ROOT / "backend" / ".python-version").read_text(),
             ),
             digest_problem(dockerfiles),
+            cosign_problem(
+                (ROOT / ".github" / "actions" / "cosign" / "action.yml").read_text(),
+                (ROOT / "deploy" / "install.py").read_text(),
+            ),
         )
         if problem
     ]
@@ -130,8 +157,8 @@ def main() -> int:
         print(problem)
     if not problems:
         print(
-            "uv, Node and Python versions agree across the images, CI and the project, "
-            "and every image is pinned by digest."
+            "uv, Node, Python and cosign versions agree across the images, CI, the installer "
+            "and the project, and every image is pinned by digest."
         )
     return 1 if problems else 0
 

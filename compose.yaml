@@ -1,6 +1,11 @@
 # LibreEkklesia bundle (docs/stack-decisions.md, section 7): Caddy, Django under Gunicorn, and
 # exactly one task worker. Copy .env.example to .env and fill it in, then:
 #   docker compose up --build
+#
+# Every release carries this file (docs/releasing.md). On a server, the installer
+# (deploy/install.py) sets LIBREEKKLESIA_WEB_IMAGE and LIBREEKKLESIA_CADDY_IMAGE in .env to the
+# release's images, named by digest, and starts the bundle with --no-build: the build sections
+# below are for development and CI only.
 
 name: libreekklesia
 
@@ -9,7 +14,7 @@ x-django: &django
     context: .
     dockerfile: deploy/web.Dockerfile
     target: runtime
-  image: libreekklesia-web:dev
+  image: ${LIBREEKKLESIA_WEB_IMAGE:-libreekklesia-web:dev}
   environment:
     DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY in .env (see .env.example)}
     DJANGO_ALLOWED_HOSTS: ${LIBREEKKLESIA_HOST:-localhost}
@@ -55,7 +60,7 @@ services:
       dockerfile: deploy/caddy.Dockerfile
       args:
         VITE_SOURCE_URL: ${LIBREEKKLESIA_SOURCE_URL:-}
-    image: libreekklesia-caddy:dev
+    image: ${LIBREEKKLESIA_CADDY_IMAGE:-libreekklesia-caddy:dev}
     environment:
       LIBREEKKLESIA_HOST: ${LIBREEKKLESIA_HOST:-localhost}
     ports:

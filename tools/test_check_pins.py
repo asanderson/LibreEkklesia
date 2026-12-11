@@ -88,5 +88,34 @@ class DigestTest(unittest.TestCase):
             self.assertIn("keep on one line", problem or "")
 
 
+class CosignTest(unittest.TestCase):
+    ACTION = "        COSIGN_VERSION: v3.1.6\n        COSIGN_SHA256: abc123\n"
+
+    def test_the_same_version_and_hash_pass(self) -> None:
+        installer = 'COSIGN_VERSION = "v3.1.6"\nCOSIGN_SHA256 = "abc123"\n'
+        self.assertIsNone(check_pins.cosign_problem(self.ACTION, installer))
+
+    def test_a_different_version_or_hash_fails(self) -> None:
+        for installer in (
+            'COSIGN_VERSION = "v3.1.7"\nCOSIGN_SHA256 = "abc123"\n',
+            'COSIGN_VERSION = "v3.1.6"\nCOSIGN_SHA256 = "def456"\n',
+        ):
+            problem = check_pins.cosign_problem(self.ACTION, installer)
+            self.assertIn("but deploy/install.py downloads", problem or "")
+
+    def test_a_missing_pin_fails(self) -> None:
+        problem = check_pins.cosign_problem(self.ACTION, 'COSIGN_VERSION = "v3.1.6"\n')
+        self.assertIn("pins no version and hash", problem or "")
+
+    def test_the_repositorys_pins_agree(self) -> None:
+        root = check_pins.ROOT
+        self.assertIsNone(
+            check_pins.cosign_problem(
+                (root / ".github" / "actions" / "cosign" / "action.yml").read_text(),
+                (root / "deploy" / "install.py").read_text(),
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
