@@ -142,7 +142,8 @@ def fetch_for(version: str) -> promote_release.Download:
     digests = {"web": "sha256:" + "a" * 64, "caddy": "sha256:" + "b" * 64}
     sbom = json.dumps({"spdxVersion": "SPDX-2.3", "packages": [{}, {}]}).encode()
     sboms = dict.fromkeys(release_images.SBOMS, sbom)
-    manifest = release_images.release_manifest(version, COMMIT, digests, sboms)
+    kit = dict.fromkeys(release_images.KIT, b"a file")
+    manifest = release_images.release_manifest(version, COMMIT, digests, sboms, kit)
 
     def fetch(url: str) -> bytes:
         if url.endswith("/release.json"):

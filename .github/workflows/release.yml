@@ -3,7 +3,9 @@
 # writes their bills of materials. When the owner publishes a GitHub release, the release becomes
 # a pre-release (the pilot channel) at once, and the first build's images are pushed to the
 # GitHub container registry, signed through Sigstore without stored keys, and listed by digest
-# in release.json, which is signed too and attached to the release with the bills of materials.
+# in release.json, which is signed too and attached to the release with the bills of materials
+# and the install kit (the compose file and the install and uninstall scripts). Last, the
+# release is installed from its own kit on a fresh runner, and removed again.
 name: Release
 
 on:
@@ -254,14 +256,17 @@ jobs:
           name: sboms
           path: ${{ runner.temp }}/release
 
-      # The images to publish must be the ones the second build made on its own runner.
+      # The images to publish must be the ones the second build made on its own runner. The
+      # install kit comes from this checkout, which is the tag's commit; release.json names the
+      # hash of each of its files.
       - name: Check the images against the second build, and write release.json
         run: |
           python3 tools/release_images.py verify --images "$RUNNER_TEMP/images" \
             --digests "$RUNNER_TEMP/digests-second/digests.json"
+          python3 tools/release_images.py kit --out "$RUNNER_TEMP/release"
           python3 tools/release_images.py manifest --version "$VERSION" --commit "$GITHUB_SHA" \
             --digests "$RUNNER_TEMP/digests-second/digests.json" --sboms "$RUNNER_TEMP/release" \
-            --out "$RUNNER_TEMP/release/release.json"
+            --kit "$RUNNER_TEMP/release" --out "$RUNNER_TEMP/release/release.json"
 
       - name: Install cosign
         uses: ./.github/actions/cosign
@@ -312,13 +317,14 @@ jobs:
           exit "$status"
 
       # Last, so the pilot sees the release only once everything above has passed.
-      - name: Attach release.json, its signature and the bills of materials
+      - name: Attach release.json, its signature, the bills of materials and the install kit
         working-directory: ${{ runner.temp }}/release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-            release.json release.json.sigstore.json ./*.spdx.json
+            release.json release.json.sigstore.json ./*.spdx.json \
+            compose.yaml install.py uninstall.py
 
       # Only the pilot's newest release goes public (owner, 10 December 2026). The pre-releases
       # this one replaces are marked, so none of them can go public later, not even if this one
@@ -337,3 +343,54 @@ jobs:
       - name: Log out of the registry
         if: always()
         run: docker logout ghcr.io
+
+  # The release must install on a server from its own kit (docs/installation.md): the installer
+  # is downloaded from the release and run as an operator would run it, on the supported system,
+  # Ubuntu 24.04. The runner has Docker already, so Ubuntu's Docker packages are not tried here.
+  # If this job fails, pull the release (docs/releasing.md).
+  install:
+    name: Install the release
+    if: github.event_name == 'release'
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      FOLDER: /opt/libreekklesia
+      VOLUMES: label=com.docker.compose.project=libreekklesia
+    steps:
+      - name: Download the installer from the release
+        run: |
+          curl --silent --show-error --fail --location --remote-name \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/install.py"
+
+      - name: Install the release as an operator would
+        run: sudo python3 install.py --yes --version "$TAG"
+
+      - name: Check that the site answers
+        run: |
+          for _ in $(seq 30); do
+            curl --silent --fail --insecure https://localhost/api/health && break
+            sleep 2
+          done
+          curl --silent --show-error --fail --insecure https://localhost/api/health
+          curl --silent --show-error --fail --insecure --output /dev/null https://localhost/app/
+          sudo docker compose --project-directory "$FOLDER" ps
+
+      - name: Install it again over itself, with the installer the release left on the server
+        run: sudo python3 "$FOLDER/install.py" --yes --version "$TAG"
+
+      - name: Show the logs
+        if: failure()
+        run: sudo docker compose --project-directory "$FOLDER" logs --no-color
+
+      - name: Uninstall and keep the data, then delete the data
+        run: |
+          sudo python3 "$FOLDER/uninstall.py" --yes
+          kept=$(sudo docker volume ls --quiet --filter "$VOLUMES")
+          test -n "$kept"
+          sudo python3 "$FOLDER/uninstall.py" --yes --delete-data
+          left=$(sudo docker volume ls --quiet --filter "$VOLUMES")
+          test -z "$left"
+          test ! -e "$FOLDER"

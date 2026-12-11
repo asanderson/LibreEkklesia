@@ -1,5 +1,6 @@
 # Builds both images, runs the backend tests inside the web image, starts the bundle with
-# Docker Compose and checks it from the outside (deploy/smoke_test.py). Task P0-09.
+# Docker Compose and checks it from the outside (deploy/smoke_test.py). Task P0-09. Then runs the
+# administration guide's commands against it (P0-15).
 name: Bundle
 
 on:
@@ -43,6 +44,25 @@ jobs:
 
       - name: Check the bundle from the outside
         run: python3 deploy/smoke_test.py
+
+      # The blocks marked "checked" in docs/administration.md, run word for word against this
+      # bundle (tools/doc_commands.py). An install lives in /opt/libreekklesia, so that name
+      # points here. A marker file shows that the restore brings back what the backup held,
+      # after every volume has been deleted in between.
+      - name: Run the administration guide's commands, with a backup and a restore
+        run: |
+          guide() { python3 tools/doc_commands.py docs/administration.md "$1" | bash -euxo pipefail; }
+          sudo ln -s "$GITHUB_WORKSPACE" /opt/libreekklesia
+          guide status
+          docker compose exec -T web sh -c 'echo kept > /data/media/marker.txt'
+          guide backup
+          docker compose down --volumes
+          docker compose up --detach --wait
+          guide restore
+          docker compose up --detach --wait
+          test "$(docker compose exec -T web cat /data/media/marker.txt)" = kept
+          guide status
+          python3 deploy/smoke_test.py
 
       - name: Show the logs
         if: failure()

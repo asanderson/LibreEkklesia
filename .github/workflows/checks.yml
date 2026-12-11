@@ -60,6 +60,17 @@ jobs:
         working-directory: backend
         run: uv run --locked mypy . ../deploy ../tools
 
+      # The install and uninstall scripts run on a server's own Python: 3.12 on Ubuntu 24.04,
+      # which is also this runner's.
+      - name: Strict type check of the server scripts for Python 3.12 (mypy)
+        working-directory: backend
+        run: uv run --locked mypy --python-version 3.12 ../deploy/install.py ../deploy/uninstall.py
+
+      - name: Test the server scripts with the runner's Python
+        run: |
+          python3 --version
+          python3 -m unittest discover -s deploy
+
       - name: Tests (pytest)
         working-directory: backend
         run: uv run --locked pytest

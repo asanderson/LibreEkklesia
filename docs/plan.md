@@ -97,11 +97,17 @@ flowchart LR
   Reproducible image builds, bill of materials, keyless Sigstore signing, signed list of image digests, publication to the GitHub container registry, no long-lived publish secrets. Pilot channel first; public channel 3 days later unless pulled.
   *Done when:* two builds of one commit give the same digests and the published image passes signature verification.
 - **P0-13 Spikes before drop 1 commits** · S each · builder
-  a) Trix keyboard and screen-reader behaviour: go or no-go; on no-go, alternatives go back to the owner. b) HTML sanitizer library for the server-side allowlist. c) Public site search: own small script or a vendored library. d) One supported server distribution for the installer; P0-12 publishes x86-64 images only, so an Arm server needs arm64 builds added first. e) Google Workspace mail relay details for the pilot.
+  a) Trix keyboard and screen-reader behaviour: go or no-go; on no-go, alternatives go back to the owner. b) HTML sanitizer library for the server-side allowlist. c) Public site search: own small script or a vendored library. d) One supported server distribution for the installer: settled by the owner on 10 December 2026 as Ubuntu 24.04 LTS on x86-64 (P0-15). P0-12 publishes x86-64 images only, so an Arm server needs arm64 builds added first. e) Google Workspace mail relay details for the pilot.
   *Done when:* each spike's result and reason are recorded in `stack-decisions.md`.
 - **P0-14 Updater prototype** · M · builder · after P0-12
   Host systemd timer that verifies signature and digest, snapshots the database, health-checks after the update, and returns to the previous digest and snapshot on failure. Triggered by a request file, never a privileged API. Stops the worker before the new web container runs migrations, and gives containers a stop grace period long enough for a running backup (P0-09 review). Finds and checks a release as `releasing.md` describes (P0-12): verified candidates only, `release.json`'s signature with the workflow, repository, tag and commit, a newer version only, each image's signature by digest, and a warning to the admin when no newer release has appeared for weeks.
   *Done when:* a deliberately broken release rolls itself back in a test machine.
+- **P0-15 Installer and operator guides, first version** · M · builder · after P0-12
+  Asked for by the owner before v0.1.0 (10 December 2026), ahead of D1-25. Install and uninstall scripts for Ubuntu 24.04 LTS, each with questions or `--yes` and defaults. The installer checks the release's signatures, turns on the host's automatic security patches and starts the bundle from images pinned by digest. Every release carries the scripts and the compose file, with their hashes in the signed `release.json`. An installation guide and an administration guide for what 0.1 does.
+  *Done when:* the Release workflow installs a release from its own kit and removes it again, and the guides' commands are the ones the tests run.
+- **P0-16 Overview, architecture and user guide** · S · docs agent
+  Also asked for before v0.1.0. An overview with the goals in priority order and a comparison with free and commercial alternatives, an architecture document with diagrams and the reasons behind the design, and a user guide for what 0.1 shows, with planned features marked as planned.
+  *Done when:* each document matches the code and the decision records, as checked by a reviewer other than the writer.
 
 **Checkpoint, end of phase 0:** the skeleton runs end to end, every scan is green, a signed image is on the test channel, rollback is proven, and the owner reviews before drop 1 starts.
 
@@ -194,8 +200,8 @@ flowchart LR
 
 ### Operations
 
-- **D1-25 Installer and operator guide** · M · after P0-13 and P0-14
-  One copy-paste guide. The install script turns on the host's automatic security patches and installs the updater.
+- **D1-25 Installer and operator guide** · M · after P0-14 and P0-15
+  One copy-paste guide. P0-15 built the installer, which turns on the host's automatic security patches, and the first guides. This task adds the updater to what the installer sets up, and brings the guides up to drop 1.
   *Done when:* someone other than the builder installs from the guide alone.
 - **D1-26 Staging update drill** · S · after D1-25
   An update and a forced rollback on a staging copy.
@@ -390,3 +396,4 @@ Each item needs an owner decision at phase start before any work begins.
 - 28 November 2026: notes from the P0-09 review added to P0-14, D1-09 and D1-24.
 - 7 December 2026: notes from P0-11 added to D1-05, D1-09 and D2-11: the page checks crawl signed out, from `/` and `/app/`.
 - 10 December 2026: notes from P0-12 added to P0-13 (the images are x86-64 only) and P0-14 (how the updater finds and checks a release).
+- 10 December 2026: the owner asked for an installer and a documentation set before v0.1.0. P0-15 and P0-16 added to phase 0; P0-13 d settled; D1-25 now builds on P0-15.

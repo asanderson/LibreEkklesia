@@ -11,6 +11,14 @@ Decision records and plans for LibreEkklesia, a free and open source church mana
 | [`feature-catalog.md`](feature-catalog.md) | 396 features in 24 areas with stable IDs such as `GIV-04` | Reference |
 | [`feature-landscape.md`](feature-landscape.md) | Research report on commercial and open source church software behind the catalog | Reference, 15 November 2026 |
 
+## Guides
+
+| Guide | For | What it holds |
+|---|---|---|
+| [`installation.md`](installation.md) | Whoever sets up the server | Install, move to a newer release, uninstall; every question and option with its default |
+| [`administration.md`](administration.md) | Whoever runs the install | What is where, everyday commands, updates, backup and restore by hand |
+| [`releasing.md`](releasing.md) | The owner, and anyone checking a release | How a release is cut, signed, checked and rebuilt |
+
 ## Which document wins
 
 1. `scope-decisions.md` wins over everything else.

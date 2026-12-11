@@ -69,6 +69,7 @@ def spdx(*packages: str) -> bytes:
 
 
 SBOMS = {name: spdx("a", "b") for name in release_images.SBOMS}
+KIT = {name: f"the release's {name}\n".encode() for name in release_images.KIT}
 DIGESTS = {"web": "sha256:" + "a" * 64, "caddy": "sha256:" + "b" * 64}
 
 
@@ -293,7 +294,7 @@ class BuildTest(unittest.TestCase):
 
 class ManifestTest(unittest.TestCase):
     def test_the_manifest_names_images_by_digest_and_hashes_the_sboms(self) -> None:
-        manifest = release_images.release_manifest("0.1.0", COMMIT, DIGESTS, SBOMS)
+        manifest = release_images.release_manifest("0.1.0", COMMIT, DIGESTS, SBOMS, KIT)
         self.assertEqual(
             manifest["images"],
             {
@@ -310,7 +311,30 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(
             sboms["web.spdx.json"], "sha256:" + hashlib.sha256(SBOMS["web.spdx.json"]).hexdigest()
         )
+        self.assertEqual(
+            manifest["files"],
+            {name: "sha256:" + hashlib.sha256(data).hexdigest() for name, data in KIT.items()},
+        )
         self.assertEqual(release_images.check_manifest(manifest), manifest)
+
+    def test_the_kit_is_the_compose_file_and_the_scripts_from_the_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            release_images.copy_kit(pathlib.Path(folder))
+            kit = release_images.read_kit(pathlib.Path(folder))
+        self.assertEqual(sorted(kit), ["compose.yaml", "install.py", "uninstall.py"])
+        root = release_images.ROOT
+        self.assertEqual(kit["compose.yaml"], (root / "compose.yaml").read_bytes())
+        self.assertEqual(kit["install.py"], (root / "deploy" / "install.py").read_bytes())
+        self.assertEqual(kit["uninstall.py"], (root / "deploy" / "uninstall.py").read_bytes())
+
+    def test_a_kit_with_a_file_missing_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            release_images.copy_kit(pathlib.Path(folder))
+            (pathlib.Path(folder) / "uninstall.py").unlink()
+            with self.assertRaisesRegex(ReleaseError, "lacks uninstall.py"):
+                release_images.read_kit(pathlib.Path(folder))
+        with self.assertRaisesRegex(ReleaseError, "Expected the kit's files"):
+            release_images.release_manifest("0.1.0", COMMIT, DIGESTS, SBOMS, {"install.py": b""})
 
     def test_bad_input_is_refused(self) -> None:
         for version, commit, sboms in (
@@ -322,10 +346,10 @@ class ManifestTest(unittest.TestCase):
             ("0.1.0", COMMIT, {"web.spdx.json": spdx("a", "b")}),
         ):
             with self.subTest(version=version, commit=commit), self.assertRaises(ReleaseError):
-                release_images.release_manifest(version, commit, DIGESTS, sboms)
+                release_images.release_manifest(version, commit, DIGESTS, sboms, KIT)
 
     def test_a_release_json_of_another_shape_is_refused(self) -> None:
-        good = release_images.release_manifest("0.1.0", COMMIT, DIGESTS, SBOMS)
+        good = release_images.release_manifest("0.1.0", COMMIT, DIGESTS, SBOMS, KIT)
         images = cast(dict[str, str], good["images"])
         for change in (
             {"tag": "v0.2.0"},
@@ -333,6 +357,8 @@ class ManifestTest(unittest.TestCase):
             {"schema": 2},
             {"images": {**images, "web": "ghcr.io/someone/else@" + DIGESTS["web"]}},
             {"images": {**images, "caddy": "ghcr.io/asanderson/libreekklesia-caddy:0.1.0"}},
+            {"files": {"install.py": "sha256:" + "a" * 64}},
+            {"files": dict.fromkeys(release_images.KIT, "not a hash")},
         ):
             with self.subTest(change=change), self.assertRaises(ReleaseError):
                 release_images.check_manifest({**good, **change})
@@ -370,7 +396,7 @@ class SignatureTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = pathlib.Path(folder) / "release.json"
             release_images.write_json(
-                path, release_images.release_manifest("0.1.0", COMMIT, DIGESTS, SBOMS)
+                path, release_images.release_manifest("0.1.0", COMMIT, DIGESTS, SBOMS, KIT)
             )
             return release_images.check_signatures(
                 path, pathlib.Path(folder) / "bundle", tag, images=images, shell=shell
@@ -404,7 +430,7 @@ class PushTest(unittest.TestCase):
             name: oci_archive(self.images / f"{name}.tar", name.encode())
             for name in release_images.NAMES
         }
-        self.manifest = release_images.release_manifest("0.1.0", COMMIT, self.digests, SBOMS)
+        self.manifest = release_images.release_manifest("0.1.0", COMMIT, self.digests, SBOMS, KIT)
 
     def tearDown(self) -> None:
         self.folder.cleanup()
@@ -426,7 +452,7 @@ class PushTest(unittest.TestCase):
     def test_nothing_is_pushed_when_an_archive_is_not_the_named_image(self) -> None:
         shell = FakeShell()
         other = {**self.digests, "caddy": "sha256:" + "f" * 64}
-        wrong = release_images.release_manifest("0.1.0", COMMIT, other, SBOMS)
+        wrong = release_images.release_manifest("0.1.0", COMMIT, other, SBOMS, KIT)
         with self.assertRaisesRegex(ReleaseError, "caddy.tar is not the image"):
             release_images.push(self.images, wrong, shell)
         self.assertEqual(shell.commands, [])
