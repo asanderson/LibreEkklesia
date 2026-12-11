@@ -5,8 +5,9 @@ How LibreEkklesia is released, how a release reaches installs, and how anyone ca
 A release is:
 
 - two container images in the GitHub container registry, `ghcr.io/asanderson/libreekklesia-web` (Django, Gunicorn and the task worker) and `ghcr.io/asanderson/libreekklesia-caddy` (Caddy with the browser app), for x86-64 Linux;
-- `release.json`, which names the release's version, tag, commit and source, its images by digest and the hashes of its bills of materials, attached to the GitHub release with its Sigstore signature bundle, `release.json.sigstore.json`;
+- `release.json`, which names the release's version, tag, commit and source, its images by digest and the hashes of its bills of materials and of its install kit, attached to the GitHub release with its Sigstore signature bundle, `release.json.sigstore.json`;
 - three bills of materials in SPDX JSON, also attached: `web.spdx.json`, `caddy.spdx.json` and `browser-app.spdx.json` (the browser app's packages, which the Caddy image carries bundled into one script).
+- the install kit, also attached: `install.py`, `uninstall.py` and `compose.yaml`, which put the release on a server and take it off again ([`installation.md`](installation.md)).
 
 ## Versions
 
@@ -28,9 +29,11 @@ A release tag is what gets images signed for every install, so only the owner ca
    ```
 
 3. On GitHub, open Releases, choose "Draft a new release", pick the existing tag `v0.1.0`, add a title and notes, tick "Set as a pre-release", and publish. Never publish a draft release you didn't write.
-4. The Release workflow runs for about a quarter of an hour. It makes the release a pre-release, checks that the tag points into `main`, builds the images twice and compares them, pushes and signs them, checks the signatures as an install would, attaches `release.json`, its signature and the bills of materials, and marks the pre-releases it replaces.
+4. The Release workflow runs for about a quarter of an hour. It makes the release a pre-release, checks that the tag points into `main`, builds the images twice and compares them, pushes and signs them, checks the signatures as an install would, attaches `release.json`, its signature, the bills of materials and the install kit, and marks the pre-releases it replaces. Last, it installs the release from its own kit on a fresh runner and removes it again.
 
 If the workflow fails, installs see nothing, because they act only on releases with a signed `release.json`. Re-run it for a passing fault, such as a network error. Otherwise pull the release (below), fix the cause on `main` and release the next patch version: a release always runs the workflow from its own tagged commit.
+
+The last job, "Install the release", runs after the files are attached. If it is the one that fails, the pilot can already see the release: pull it, unless the fault is plainly the runner's and a re-run of the job passes.
 
 The first release stops at "Check that installs can pull the images without signing in": the registry creates both packages as private. Open each package (`libreekklesia-web`, `libreekklesia-caddy`) from the repository's Packages list, make it public in its settings, then re-run the failed job.
 
@@ -51,6 +54,7 @@ Keep GitHub's immutable releases setting off: the workflow attaches its files af
 - **Reproducible images.** Every pull request builds both images twice, on separate runners one after the other, and the "Reproducible images" check fails unless the digests agree. The builds use the committed files of HEAD, the BuildKit pinned in `.github/release/buildkit.Dockerfile`, timestamps from the commit (`SOURCE_DATE_EPOCH`) and no provenance attestation, which records when a build ran. A release publishes its first build's images only after checking them against its second build.
 - **Isolation.** The build jobs can only read the repository, and the browser app's build runs without network. Two jobs may write, and only for a published release: one makes the release a pre-release, and `Sign and publish` pushes packages, signs through Sigstore, attaches files and marks the pre-releases the release replaces. Neither builds anything or runs a dependency's code. No job holds a long-lived secret: the registry and GitHub accept the workflow's own short-lived token, and Sigstore its OIDC token.
 - **Signatures.** cosign signs each image by digest and `release.json` without stored keys. Each signature's certificate names the workflow file, the repository, the tag and the commit it ran for, and Sigstore's public transparency log records it.
+- **Installable.** Every release is installed from its own kit by its own Release run: the installer is downloaded from the release, run as an operator would run it on Ubuntu 24.04, run a second time over itself, and removed with the uninstaller, first keeping the data and then deleting it. The runner has Docker already, so installing Docker from Ubuntu's packages is the one step this does not cover.
 - **Limits.** A compromised dependency would run the same way in both builds, so their digests would still agree: pins, hashes and the 7-day delay are the defence there. Both builds also share GitHub's runners and the pinned BuildKit; a rebuild on another machine (below) is the check against those. The registry's version tags, such as `:0.1.0`, can be moved by any workflow in this repository that asks to write packages, so installs and checks always pull by the digests in `release.json`.
 
 ## Check a release
@@ -61,7 +65,7 @@ Anyone can check a release with bash, cosign 3 or newer, curl and jq. The pipeli
 set -euo pipefail
 TAG=v0.1.0
 BASE=https://github.com/asanderson/LibreEkklesia/releases/download/$TAG
-for file in release.json release.json.sigstore.json web.spdx.json caddy.spdx.json browser-app.spdx.json; do
+for file in release.json release.json.sigstore.json web.spdx.json caddy.spdx.json browser-app.spdx.json compose.yaml install.py uninstall.py; do
   curl --fail --location --remote-name "$BASE/$file"
 done
 IDENTITY=(
@@ -78,7 +82,7 @@ refs=$(jq -r '.images[]' release.json)
 for ref in $refs; do
   cosign verify "${IDENTITY[@]}" "$ref" > /dev/null
 done
-jq -r '.sboms | to_entries[] | "\(.value | ltrimstr("sha256:"))  \(.key)"' release.json | sha256sum --check
+jq -r '.sboms + .files | to_entries[] | "\(.value | ltrimstr("sha256:"))  \(.key)"' release.json | sha256sum --check
 ```
 
 The script stops at the first check that fails. The `jq -e` line matters: the signature ties `release.json` to its tag, so a `release.json` copied from another release fails there.
@@ -95,12 +99,12 @@ The build uses the committed files of the tag, so local changes, line-end settin
 
 ## How an install takes a release
 
-What P0-14's updater builds on. GitHub's release flags are unsigned hints: anyone who can edit releases can change them, so every decision rests on what the signatures prove.
+What the installer (`deploy/install.py`) does today, in steps 1 to 4, and what P0-14's updater builds on. GitHub's release flags are unsigned hints: anyone who can edit releases can change them, so every decision rests on what the signatures prove.
 
 1. Find the candidate: for the pilot, the highest version whose signed files verify; for the public channel, GitHub's latest release (`GET /repos/asanderson/LibreEkklesia/releases/latest`), verified the same way. P0-14 decides whether the public channel also requires `release.json`'s time in the transparency log to be 3 days old.
 2. Check `release.json`'s signature with every option in the check above: workflow, issuer, trigger, repository, the release's tag as ref, and `release.json`'s own commit. Check that `release.json` names that tag and its version.
 3. Refuse a version that isn't newer than the installed one. Only the updater's own rollback goes back.
-4. Pull each image by the digest in `release.json`, and check its signature with the same options before using it.
+4. Pull each image by the digest in `release.json`, and check its signature with the same options before using it. Check the kit's files against their hashes in `release.json` before using them.
 5. Tell the admin when no newer verified release has appeared for weeks: a deleted or altered release must not stop security updates without anyone noticing.
 
 ## One-time setup (owner)
@@ -123,7 +127,7 @@ What P0-14's updater builds on. GitHub's release flags are unsigned hints: anyon
 ## Maintaining the pipeline
 
 - The BuildKit pin is updated by Dependabot. A newer BuildKit may give different digests for commits from then on, never for earlier ones.
-- cosign's version and hash sit in `.github/actions/cosign/action.yml`, and Trivy's image in `.github/scans/scanners.Dockerfile`. The Release workflow, the Promote workflow and the image scan share them.
+- cosign's version and hash sit in `.github/actions/cosign/action.yml`, and Trivy's image in `.github/scans/scanners.Dockerfile`. The Release workflow, the Promote workflow and the image scan share them. The installer pins the same cosign in `deploy/install.py`; `tools/check_pins.py` fails when the two differ.
 - `tools/release_images.py` holds the signing identity that the workflows check. Its tests check that the check above uses every option, and that no other workflow can call the Release workflow.
 - When "Reproducible images" fails, something in an image depends on when or where it was built. Find what differs between the two builds' archives, such as a file's time, an order or a generated value, and make it come from the commit instead.
 - Sigstore's transparency log is public: the owner can watch it for signatures made with this workflow's identity, to spot a release that shouldn't exist.

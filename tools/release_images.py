@@ -9,8 +9,11 @@ docs/releasing.md explains releases. Subcommands:
   added. So two builds of one commit give the same digests, on any machine.
 - compare: fails unless two digests.json files name the same digests.
 - verify: fails unless the archives in a folder have the digests that a digests.json names.
+- kit: copies what a release carries for servers into a folder: the compose file and the
+  install and uninstall scripts (docs/installation.md).
 - manifest: writes release.json, which names the release's version, commit and source, its
-  images by digest and the hashes of its bills of materials. The Release workflow signs it.
+  images by digest and the hashes of its bills of materials and of the kit's files. The Release
+  workflow signs it.
 - push: pushes the archives to the GitHub container registry with skopeo, keeping their digests.
 - check-signatures: checks, with cosign 3, that the Release workflow signed release.json, and
   with --images each image it names, for the release of the given tag.
@@ -86,6 +89,13 @@ NAMES = tuple(image.name for image in IMAGES)
 # One bill of materials per image, and one for the browser app's packages, which the Caddy image
 # carries bundled into a single script where no scanner can list them.
 SBOMS = (*(f"{name}.spdx.json" for name in NAMES), "browser-app.spdx.json")
+# What a release carries for servers (docs/installation.md): each file's name on the release,
+# and where it is in the repository. The installer checks them against release.json.
+KIT = {
+    "compose.yaml": "compose.yaml",
+    "install.py": "deploy/install.py",
+    "uninstall.py": "deploy/uninstall.py",
+}
 
 
 class Shell:
@@ -368,22 +378,45 @@ def read_sboms(folder: pathlib.Path) -> dict[str, bytes]:
     return {name: (folder / name).read_bytes() for name in SBOMS}
 
 
+def copy_kit(out: pathlib.Path) -> None:
+    """Copy the kit's files from the repository into out, under their names on a release."""
+    out.mkdir(parents=True, exist_ok=True)
+    for name, source in KIT.items():
+        (out / name).write_bytes((ROOT / source).read_bytes())
+
+
+def read_kit(folder: pathlib.Path) -> dict[str, bytes]:
+    missing = [name for name in KIT if not (folder / name).is_file()]
+    if missing:
+        raise ReleaseError(f"{folder} lacks {', '.join(missing)}.")
+    return {name: (folder / name).read_bytes() for name in KIT}
+
+
+def hashes(files: Mapping[str, bytes]) -> dict[str, str]:
+    return {name: f"sha256:{hashlib.sha256(data).hexdigest()}" for name, data in files.items()}
+
+
 def release_manifest(
-    version: str, commit: str, digests: Mapping[str, str], sboms: Mapping[str, bytes]
+    version: str,
+    commit: str,
+    digests: Mapping[str, str],
+    sboms: Mapping[str, bytes],
+    kit: Mapping[str, bytes],
 ) -> dict[str, object]:
     check_version(version)
     if COMMIT.fullmatch(commit) is None:
         raise ReleaseError(f"{commit!r} is not a full commit hash.")
     if sorted(sboms) != sorted(SBOMS):
         raise ReleaseError(f"Expected the bills of materials {', '.join(SBOMS)}.")
+    if sorted(kit) != sorted(KIT):
+        raise ReleaseError(f"Expected the kit's files {', '.join(KIT)}.")
     for name, data in sboms.items():
         check_sbom(name, data)
     return {
         "commit": commit,
+        "files": hashes(kit),
         "images": {image.name: f"{image.repository}@{digests[image.name]}" for image in IMAGES},
-        "sboms": {
-            name: f"sha256:{hashlib.sha256(data).hexdigest()}" for name, data in sboms.items()
-        },
+        "sboms": hashes(sboms),
         "schema": MANIFEST_SCHEMA,
         # The commit, not the tag: the link keeps working if the release is pulled.
         "source": f"{SOURCE}/tree/{commit}",
@@ -398,7 +431,7 @@ def check_manifest(manifest: Any) -> dict[str, Any]:
     if not isinstance(manifest, dict) or manifest.get("schema") != MANIFEST_SCHEMA:
         raise ReleaseError(problem)
     version, commit = manifest.get("version"), manifest.get("commit")
-    images, sboms = manifest.get("images"), manifest.get("sboms")
+    images, sboms, files = manifest.get("images"), manifest.get("sboms"), manifest.get("files")
     if (
         not isinstance(version, str)
         or VERSION.fullmatch(version) is None
@@ -410,7 +443,12 @@ def check_manifest(manifest: Any) -> dict[str, Any]:
         or sorted(images) != sorted(NAMES)
         or not isinstance(sboms, dict)
         or sorted(sboms) != sorted(SBOMS)
-        or not all(isinstance(value, str) and DIGEST.fullmatch(value) for value in sboms.values())
+        or not isinstance(files, dict)
+        or sorted(files) != sorted(KIT)
+        or not all(
+            isinstance(value, str) and DIGEST.fullmatch(value)
+            for value in (*sboms.values(), *files.values())
+        )
     ):
         raise ReleaseError(problem)
     for image in IMAGES:
@@ -501,11 +539,15 @@ def parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--images", type=pathlib.Path, required=True)
     verify_parser.add_argument("--digests", type=pathlib.Path, required=True)
 
+    kit_parser = commands.add_parser("kit", help="copy the kit's files into a folder")
+    kit_parser.add_argument("--out", type=pathlib.Path, required=True)
+
     manifest_parser = commands.add_parser("manifest", help="write release.json")
     manifest_parser.add_argument("--version", required=True)
     manifest_parser.add_argument("--commit", required=True)
     manifest_parser.add_argument("--digests", type=pathlib.Path, required=True)
     manifest_parser.add_argument("--sboms", type=pathlib.Path, required=True)
+    manifest_parser.add_argument("--kit", type=pathlib.Path, required=True)
     manifest_parser.add_argument("--out", type=pathlib.Path, required=True)
 
     push_parser = commands.add_parser("push", help="push the archives that release.json names")
@@ -544,9 +586,16 @@ def main(argv: Sequence[str] | None = None, shell: Shell | None = None) -> int:
         elif args.command == "verify":
             verify(args.images, read_digests(args.digests))
             print("The archives have the expected digests.")
+        elif args.command == "kit":
+            copy_kit(args.out)
+            print(f"Copied {', '.join(KIT)} into {args.out}.")
         elif args.command == "manifest":
             manifest = release_manifest(
-                args.version, args.commit, read_digests(args.digests), read_sboms(args.sboms)
+                args.version,
+                args.commit,
+                read_digests(args.digests),
+                read_sboms(args.sboms),
+                read_kit(args.kit),
             )
             write_json(args.out, manifest)
             print(args.out.read_text(), end="")
