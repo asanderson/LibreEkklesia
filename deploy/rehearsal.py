@@ -2,17 +2,18 @@
 
 For a CI runner (the Bundle workflow), never for a server: it installs packages, changes the
 machine's update settings and starts the site on ports 80 and 443. Run it as root from the
-repository root, once `docker compose build` has made the two images:
+repository root, once the two images are built and named as IMAGES below names them (the
+workflow's "Build the images" step):
 
     sudo python3 -I deploy/rehearsal.py --throwaway-machine
 
-A release cannot be checked before it exists, so the signature checks are left out here. The
-unit tests cover them with a stand-in for cosign, and the Release workflow's last job runs the
-whole installer against the real release. Everything after the checks runs for real, through
-the installer's own functions: the server's packages and update settings, the files in
-/opt/libreekklesia, the start, and a second start over the first, which is what a move to a
-newer release does. The workflow then checks the site and runs the uninstaller as an operator
-would.
+A release cannot be checked before it exists, so the signature checks are left out here, and so
+is the pull of the images by digest, which needs a registry. The unit tests cover the checks
+with a stand-in for cosign, and the Release workflow's last job runs the whole installer against
+the real release. Everything else after the checks runs for real, through the installer's own
+functions: the server's packages and update settings, the files in /opt/libreekklesia, the
+start, and a second start over the first, which is what a move to a newer release does. The
+workflow then checks the site and runs the uninstaller as an operator would.
 """
 
 import argparse
@@ -33,8 +34,11 @@ sys.path.insert(0, str(DEPLOY))
 import install  # noqa: E402
 
 VERSION = "0.0.0"
-# The names that `docker compose build` gives the images (compose.yaml).
-IMAGES = {"web": "libreekklesia-web:dev", "caddy": "libreekklesia-caddy:dev"}
+# The images of this checkout, under names of their own. compose.yaml falls back to the names
+# in FALLBACKS when .env names no image, so those must be gone: the site then starts only if
+# Compose takes the names from the .env that the installer writes.
+IMAGES = {"web": "libreekklesia-web:rehearsal", "caddy": "libreekklesia-caddy:rehearsal"}
+FALLBACKS = ("libreekklesia-web:dev", "libreekklesia-caddy:dev")
 KIT = {
     "compose.yaml": DEPLOY.parent / "compose.yaml",
     "install.py": DEPLOY / "install.py",
@@ -119,18 +123,28 @@ def rehearse(host: install.Host) -> None:
     for image in IMAGES.values():
         expect(
             host.succeeds(["docker", "image", "inspect", image]),
-            f"The image {image} is not here: run `docker compose build` first.",
+            f"The image {image} is not here: build and name the images as the Bundle workflow "
+            "does.",
+        )
+    for image in FALLBACKS:
+        expect(
+            not host.succeeds(["docker", "image", "inspect", image]),
+            f"The image {image} is here. Remove that name, or a start would not show that "
+            "Compose takes the images from .env.",
         )
     folder.mkdir(mode=0o755)
     with tempfile.TemporaryDirectory(dir=folder) as staging:
         staged = pathlib.Path(staging)
         stage(staged, manifest)
+        # The installer's own steps after its checks, in its order, less the pull.
         host.say("Rehearsal: a first install.")
+        install.place_uninstaller(host, staged)
         install.prepare_server(host, plan)
         install.start(host, plan, manifest, staged)
         key = check(host, plan)
         host.say("Rehearsal: the same again over it, as a move to a newer release does.")
         later = dataclasses.replace(plan, auto_reboot=True, reboot_time="04:30")
+        install.place_uninstaller(host, staged)
         install.prepare_server(host, later)
         install.start(host, later, manifest, staged)
         expect(check(host, later) == key, "the second start changed the site's secret key")
