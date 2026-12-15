@@ -120,6 +120,15 @@ jobs:
             docker image rm "libreekklesia-$image:dev"
           done
 
+      # GitHub's runner image lets every user write to /opt. On a server /opt is root's alone,
+      # and the installer refuses anything else: whoever can change /opt could put another
+      # folder in the install's place (deploy/install.py, check_server). These are the two
+      # commands the installer's message names.
+      - name: Make /opt root's alone, as it is on a server
+        run: |
+          stat --format 'before: %U:%G %a %n' /opt
+          sudo chown root:root /opt && sudo chmod go-w /opt
+
       - name: Install with the installer's own steps, twice
         run: sudo python3 -I deploy/rehearsal.py --throwaway-machine
 
