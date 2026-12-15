@@ -136,9 +136,10 @@ def on_main(api: Api, repository: str, commit: str) -> bool:
     return isinstance(answer, Mapping) and answer.get("status") in ("ahead", "identical")
 
 
-def release_run_succeeded(api: Api, repository: str, tag: str, commit: str) -> bool:
-    """Whether the Release workflow's newest run for this release finished well: every job of
-    it, the test install included. A re-run of a failed job counts, as it is the same run."""
+def release_run_problem(api: Api, repository: str, tag: str, commit: str) -> str | None:
+    """What is wrong with the Release workflow's newest run for this release, or None when it
+    finished well: every job of it, the test install included. A re-run of a failed job counts,
+    as it is the same run."""
     answer = api(
         "GET",
         f"/repos/{repository}/actions/workflows/{RELEASE_WORKFLOW}/runs"
@@ -146,16 +147,24 @@ def release_run_succeeded(api: Api, repository: str, tag: str, commit: str) -> b
         None,
     )
     found = answer.get("workflow_runs") if isinstance(answer, Mapping) else None
-    # A run started by a release names the release's tag as its branch.
-    runs = [
-        run
-        for run in (found if isinstance(found, list) else [])
-        if isinstance(run, Mapping) and run.get("head_branch") == tag
+    runs = [run for run in (found if isinstance(found, list) else []) if isinstance(run, Mapping)]
+    # A run started by a release should name the release's tag as its branch. GitHub's
+    # documentation does not say so, and no release has run yet to show it. So a run that names
+    # no branch at all counts for this release too, while a run that names another tag is
+    # another release's and never counts. If GitHub names something else altogether, nothing is
+    # promoted, and the message below shows what the runs were called.
+    ours = [run for run in runs if run.get("head_branch") == tag] or [
+        run for run in runs if not run.get("head_branch")
     ]
-    if not runs:
-        return False
-    newest = max(runs, key=lambda run: int(run.get("run_number") or 0))
-    return newest.get("status") == "completed" and newest.get("conclusion") == "success"
+    if not ours:
+        named = ", ".join(sorted({str(run.get("head_branch")) for run in runs}))
+        return "no run was found" + (f" (runs of its commit name {named})" if named else "")
+    newest = max(ours, key=lambda run: int(run.get("run_number") or 0))
+    if newest.get("status") != "completed":
+        return f"run {newest.get('run_number')} is {newest.get('status')}"
+    if newest.get("conclusion") != "success":
+        return f"run {newest.get('run_number')} ended in {newest.get('conclusion')}"
+    return None
 
 
 def github_api(api_url: str, token: str) -> Api:
@@ -234,10 +243,12 @@ def promote(
         if not on_main(api, repository, manifest["commit"]):
             raise release_images.ReleaseError(f"its commit {manifest['commit']} is not on main.")
         # The signed files are attached before the workflow's last job installs the release.
-        if not release_run_succeeded(api, repository, str(tag), manifest["commit"]):
+        problem = release_run_problem(api, repository, str(tag), manifest["commit"])
+        if problem:
             raise release_images.ReleaseError(
                 "the Release workflow's run for it has not finished well, its test install "
-                "included. Re-run what failed, or pull the release (docs/releasing.md)."
+                f"included: {problem}. Re-run what failed, or pull the release "
+                "(docs/releasing.md)."
             )
     except release_images.ReleaseError as error:
         print(f"error: {tag} stays on the pilot channel: {error}", file=sys.stderr)

@@ -232,12 +232,25 @@ class MainTest(unittest.TestCase):
         )
 
     def test_a_release_whose_test_install_failed_stays_on_the_pilot(self) -> None:
-        for runs, why in (
-            ([run("v0.1.0", conclusion="failure")], "a failed job"),
-            ([run("v0.1.0", conclusion=None)], "still running"),
-            ([run("v0.1.0", 1), run("v0.1.0", 2, "failure")], "published again, and that failed"),
-            ([run("v0.0.9")], "another release's run"),
-            ([], "no run at all"),
+        for runs, why, found in (
+            ([run("v0.1.0", conclusion="failure")], "a failed job", "run 1 ended in failure"),
+            ([run("v0.1.0", conclusion=None)], "still running", "run 1 is in_progress"),
+            (
+                [run("v0.1.0", 1), run("v0.1.0", 2, "failure")],
+                "published again, and that failed",
+                "run 2 ended in failure",
+            ),
+            (
+                [run("v0.0.9")],
+                "another release's run",
+                "no run was found (runs of its commit name v0.0.9)",
+            ),
+            (
+                [run("v0.1.0", 1, "failure"), {**run("v0.1.0", 2), "head_branch": None}],
+                "a run that names it failed, and one that names nothing passed",
+                "run 1 ended in failure",
+            ),
+            ([], "no run at all", "no run was found."),
         ):
             with self.subTest(why=why):
                 api = FakeApi([release("v0.1.0")], runs=runs)
@@ -245,12 +258,21 @@ class MainTest(unittest.TestCase):
                 self.assertEqual(status, 1)
                 self.assertIn("v0.1.0 stays on the pilot channel", output)
                 self.assertIn("has not finished well, its test install included", output)
+                self.assertIn(found, output)
                 self.assertEqual({call[0] for call in api.calls}, {"GET"})
                 self.assertEqual(
                     api.calls[-1][1],
                     "/repos/asanderson/LibreEkklesia/actions/workflows/release.yml/runs"
                     f"?event=release&head_sha={COMMIT}&per_page=100",
                 )
+
+    def test_a_run_that_names_no_branch_counts_for_the_release(self) -> None:
+        # Should GitHub leave the branch of a release's run empty, the release still goes public.
+        unnamed = {**run("v0.1.0", 2), "head_branch": None}
+        api = FakeApi([release("v0.1.0", id=42)], runs=[run("v0.0.9", 1, "failure"), unnamed])
+        status, output = self.run_main(api)
+        self.assertEqual(status, 0, output)
+        self.assertEqual(api.calls[-1][0], "PATCH")
 
     def test_a_failed_job_that_was_run_again_and_passed_lets_the_release_through(self) -> None:
         api = FakeApi(
