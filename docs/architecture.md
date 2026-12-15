@@ -20,6 +20,7 @@ flowchart LR
     end
 
     ca["Certificate authority"]
+    ubuntu["Ubuntu's package archive"]
     gh["GitHub<br/>releases and container registry"]
     sig["Sigstore<br/>public record of signatures"]
     mail["The church's mail account"]:::planned
@@ -30,6 +31,7 @@ flowchart LR
     staff -. "HTTPS: staff admin" .-> le
     operator -- "SSH: install and look after" --> server
     le -- "gets its certificate" --> ca
+    server -- "Docker and security updates" --> ubuntu
     server -- "installer downloads a release" --> gh
     server -- "installer checks signatures" --> sig
     le -. "sign-in codes and alerts" .-> mail
@@ -41,12 +43,13 @@ flowchart LR
 | Outside party | Used for | When |
 |---|---|---|
 | A certificate authority (Let's Encrypt by default) | The site's HTTPS certificate | Built |
+| Ubuntu's package archive | Docker, and the server's automatic security updates | Built |
 | GitHub | The source, the releases and the container images | Built |
 | Sigstore | Proof of who signed a release | Built |
 | The church's own mail account | Sign-in codes, invitations and form alerts | Planned (`plan.md`, D1-02) |
 | Backup storage chosen by the church | Encrypted backups off the server | Planned (D1-03) |
 
-No analytics service, error tracker, font host or content network is involved, now or in the plan. A visitor's browser talks to the church's server and to nobody else (security rule 3). The planned exception is a video or a map, which will load from its host only when the visitor clicks it.
+No analytics service, error tracker, font host or content network is involved, now or in the plan. A visitor's browser talks to the church's server and to nobody else (security rule 3). The planned exception is video, which will load from its host only when the visitor clicks it; a map will be a picture with a link.
 
 ## Inside an install
 
@@ -83,9 +86,9 @@ flowchart TB
 |---|---|---|
 | `caddy` | Caddy, with the built browser app inside its image | Terminates HTTPS and renews the certificate. Serves the public site and the browser app as files. Forwards only `/api/` to Django, after reading the whole request (1 MB at most). The only container with open ports. |
 | `web` | Django with Django Ninja, under Gunicorn with two synchronous workers | The REST API. On start it runs Django's deploy check, including a check that SQLite's full-text search works, then the database migrations. |
-| `worker` | The same image as `web` | Background and scheduled jobs through Django's Tasks framework. A lock on the data volume refuses a second worker. |
+| `worker` | The same image as `web` | Background and scheduled jobs through Django's Tasks framework; 0.1 has no jobs of its own yet. A lock on the data volume refuses a second worker. |
 | Browser app | Vue 3, built by Vite into static files | The member portal and staff admin, under `/app/`. In 0.1 it is a shell with one page. |
-| Database | SQLite, one file, in write-ahead-logging mode | Everything the church stores. In 0.1, only the tables the framework creates for itself. |
+| Database | SQLite, one file, in write-ahead-logging mode | The church's records; uploaded files will go to the media volume. In 0.1 it holds only the tables that Django and its two add-ons, for sign-in and for tasks, create for themselves. |
 
 Where a request goes:
 
@@ -100,7 +103,7 @@ Every container runs as a user without root rights, on a read-only file system, 
 
 ## The public site is files, not an application
 
-This is the central design choice, and it is planned work (`plan.md`, D1-09): 0.1 has the wall, but nothing behind it yet.
+This is the central design choice, and it is planned work (`plan.md`, D1-09). In 0.1 the separation is in place: the web server serves the site's folder and can reach nothing of the application but `/api/`. There are no pages in that folder yet, and no member data to protect.
 
 ```mermaid
 flowchart TB
@@ -119,7 +122,7 @@ Pages that depend on the date, such as upcoming events, are written again by a s
 
 ## The browser app and the API
 
-- **One origin.** The site, the app and the API share one address. Sign-in sessions will be cookies that scripts cannot read, with protection against cross-site requests. Nothing is kept in browser storage.
+- **One origin.** The site, the app and the API share one address. Sign-in sessions will be cookies that scripts cannot read, with protection against cross-site requests. No tokens are kept in browser storage.
 - **A typed contract.** Django Ninja describes the API as OpenAPI. The description is committed, the browser app's types are generated from it, and CI fails when the two differ. In 0.1 the API has one operation, `GET /api/health`, and serves its own description at `/api/openapi.json`. The interactive documentation page is off.
 - **A short dependency list.** The app may use eight things, by name: Vue, Vue Router, Pinia when needed, the generated API client, native HTML elements before any component library, Vue's own form binding, vue-i18n, and Vite with TypeScript to build (`stack-decisions.md`, section 5). Anything else needs a written reason.
 - **Sign-in (planned).** django-allauth in headless mode is installed and not yet wired. Members will sign in with a one-time code sent by email; staff with a passkey or an authenticator code, enforced.
@@ -130,7 +133,7 @@ Pages that depend on the date, such as upcoming events, are written again by a s
 - **One SQLite file per church,** on the data volume, so the bundle has no database server. The code stays portable to PostgreSQL.
 - **One church per install.** Hosting several churches means several isolated installs, each with its own containers, database and backups, not one shared database with a column that tells churches apart.
 - **Search (planned)** uses SQLite's built-in full-text search for the portal and admin, inside the same file, and a small index file written at publish time for the public site. No search server.
-- **Uploaded files** live on the media volume. Video stays with a video host.
+- **Uploaded files** will live on the media volume, which is empty in 0.1. Video stays with a video host.
 - **Backups (planned)** are encrypted with restic and sent off the server, with a restore test in the admin. Until then, [`administration.md`](administration.md) shows a copy by hand.
 
 ## From a commit to a church's server
@@ -155,11 +158,12 @@ sequenceDiagram
     RW->>REG: push the images, named by digest
     RW->>SIG: sign the images and release.json, with no stored key
     RW->>GH: attach release.json, its signature, bills of materials, install kit
-    RW->>RW: install the release from its own kit, then remove it
+    RW->>RW: install the release on a fresh runner, then remove it
     Note over GH: 3 days later the Promote workflow makes it the latest release, which is the public channel
-    SRV->>GH: installer downloads release.json and the kit
+    SRV->>GH: installer downloads release.json and its signature
     SRV->>SIG: check who signed, for which tag and commit
-    SRV->>REG: pull the images by digest
+    SRV->>GH: download the release's files, check each against its signed hash
+    SRV->>REG: check each image's signature, then pull it by digest
     SRV->>SRV: start the bundle
 ```
 
@@ -167,7 +171,7 @@ Three properties matter here:
 
 - **Reproducible.** Two builds of one commit give the same images, bit for bit, and every pull request proves it. Anyone can rebuild a release and compare.
 - **Signed without a key to steal.** The Release workflow signs with a short-lived identity that names the workflow, the repository, the tag and the commit. A server accepts a release only if all four match.
-- **Checked before use.** The installer verifies the release's signature, then the hash of every file and the signature of every image, before it changes a running install.
+- **Checked before use.** The installer verifies the release's signature, then the hash of every file and the signature of every image, before it touches a running install's containers or files.
 
 Updates on a timer are the next piece (`plan.md`, P0-14):
 
@@ -192,21 +196,21 @@ Every change goes through a pull request, and these checks run on it. The rulese
 
 | Check | What it does |
 |---|---|
-| Backend | Lint, strict types and tests for the Python code, the tools and the server scripts |
-| Browser app | Lint, type check, tests and a check that the API types match the API |
+| Backend | Lint, strict types and tests for the Python code, the tools and the server scripts. One test compares the committed API description with the API. |
+| Browser app | Lint, type check, tests, a build, and a check that the app's API types match the committed API description |
 | Dependency audit | Known vulnerabilities in the Python and JavaScript dependencies, also nightly |
 | Compose smoke test | Builds the bundle, starts it, and checks it from the outside; then runs the administration guide's commands, with a backup and a restore |
 | Page checks | Opens every page in a browser. Tests it against the automated WCAG 2.2 A and AA rules at a desktop and a phone width, and checks that it works under the real content security policy and loads nothing from another origin |
 | ZAP baseline | A passive security scan of the running bundle |
-| Image scan | Known vulnerabilities in both container images |
+| Image scan | Fails on a vulnerability rated high or critical for which a fix exists, in either container image |
 | CodeQL | Static analysis of the Python, the TypeScript and the workflows |
 | Reproducible images | Two builds of the same commit must match |
 
-New dependency releases wait 7 days before the project adopts them, security fixes excepted. Every dependency is pinned with a hash, and every workflow action is pinned by commit (`stack-decisions.md`, section 2).
+New dependency releases wait about 7 days before the project adopts them, security fixes excepted, and every dependency is pinned with a hash (`stack-decisions.md`, section 2). Every workflow action is pinned by commit (section 10).
 
 ## Design decisions
 
-The main choices, with the reason for each. The record has the full reasoning and what was rejected.
+The main choices, with the reason that the record gives for each. Where the record gives none, the row says so. The record has the full reasoning and what was rejected.
 
 | Decision | Why | Record: section of `stack-decisions.md`, unless another document is named |
 |---|---|---|
@@ -216,7 +220,7 @@ The main choices, with the reason for each. The record has the full reasoning an
 | Vue 3 with an eight-item allowlist | The smallest third-party footprint: Vue maintains its own router and state library. React was the first pick. | §5 |
 | Public pages written by Django templates | No Node in production | §6 |
 | SQLite full-text search and a static index | A search engine would be a fourth container that needs far more memory than the rest of the bundle | §11, §13 |
-| Caddy | Automatic HTTPS: it gets and renews the certificate on its own | §7 |
+| Caddy | The record states no reason and names what Caddy provides: automatic HTTPS. It gets and renews the certificate on its own. | §7 |
 | Docker Compose, with the project's own updater | The owner's choice over Podman; seven guardrails cover what Podman's auto-update would have given | §7, §8 |
 | Exactly one task worker | Several workers on SQLite can run a job twice | §11 |
 | Few dependencies, pinned with hashes, adopted after 7 days | Supply-chain attacks in 2026 came through dependencies and CI actions | §2, §14 |
@@ -225,7 +229,7 @@ The main choices, with the reason for each. The record has the full reasoning an
 | Ubuntu 24.04 LTS as the one supported server | Every release is test-installed on the system churches run | §10, §12 |
 | Install scripts in Python, standard library only | Tested and type-checked like the rest; nothing to install first | §10 |
 | No third-party content on any page | Security rule 3; enforced by the content security policy and checked on every page | `scope-decisions.md` §4 |
-| AGPL-3.0 | Whoever runs a changed version for other people must offer them its source; the app's footer links to it | `scope-decisions.md` §2 |
+| AGPL-3.0 | The record states no reason. What the license requires: whoever runs a changed version for other people must offer them its source, which the app's footer links to. | `scope-decisions.md` §2 |
 
 ## The repository
 

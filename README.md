@@ -20,7 +20,7 @@ With Docker and Docker Compose: copy `.env.example` to `.env`, set `DJANGO_SECRE
 
 - [`docs/overview.md`](docs/overview.md): purpose, goals in priority order, and a comparison with other church software.
 - [`docs/architecture.md`](docs/architecture.md): how it is built, with diagrams and the reasons.
-- [`docs/installation.md`](docs/installation.md), [`docs/administration.md`](docs/administration.md) and [`docs/user-guide.md`](docs/user-guide.md): the guides.
+- [`docs/installation.md`](docs/installation.md), [`docs/administration.md`](docs/administration.md) and [`docs/user-guide.md`](docs/user-guide.md): the three guides for installing, running and using it.
 - [`docs/plan.md`](docs/plan.md): delivery phases, tasks and the definition of done.
 - [`docs/README.md`](docs/README.md): index of every document, decisions included.
 
