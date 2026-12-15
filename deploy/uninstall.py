@@ -26,7 +26,15 @@ import sys
 # with a module's name would run as root. The guides start this script with "python3 -I", which
 # leaves that folder out. Started without it, the script takes the folder out itself, before it
 # imports anything else.
-if __name__ == "__main__" and not sys.flags.safe_path:
+
+
+def script_folder_is_searched(flags: object = sys.flags) -> bool:
+    """Whether Python put the script's folder on its module search path. "-I" keeps it off:
+    Python 3.11 and newer show that as safe_path, older ones only as isolated."""
+    return not getattr(flags, "safe_path", getattr(flags, "isolated", False))
+
+
+if __name__ == "__main__" and script_folder_is_searched():
     del sys.path[0]
 
 import argparse
@@ -44,17 +52,23 @@ IMAGE_SETTINGS = ("LIBREEKKLESIA_WEB_IMAGE", "LIBREEKKLESIA_CADDY_IMAGE")
 # What stays in the install folder while the data is kept.
 KEPT_WITH_DATA = (".env", "release.json", "release.json.sigstore.json", "uninstall.py")
 CONFIRM_DELETE = "DELETE"
-# Settings from root's own environment could point Docker or Compose somewhere else. Every
-# command gets the environment without these names (the same list as deploy/install.py).
-UNSAFE_ENVIRONMENT = (
-    "COMPOSE_",
-    "COSIGN_",
-    "DJANGO_",
-    "DOCKER_",
-    "LIBREEKKLESIA_",
-    "SIGSTORE_",
-    "TUF_",
+# Settings from the caller's environment could point Docker or Compose somewhere else, or pick
+# another docker. Every command gets root's home, a fixed search path and no more of this
+# process's environment than these names (the same as in deploy/install.py; a test compares).
+ROOT_HOME = "/root"
+SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+PASSED_ON = (
+    "LANG",
+    "LANGUAGE",
+    "TERM",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
 )
+PASSED_ON_PREFIX = "LC_"
 
 
 class UninstallError(Exception):
@@ -66,10 +80,14 @@ class Declined(UninstallError):
 
 
 def environment() -> dict[str, str]:
-    """This process's environment, without the names in UNSAFE_ENVIRONMENT."""
-    return {
-        name: value for name, value in os.environ.items() if not name.startswith(UNSAFE_ENVIRONMENT)
+    """The environment for a command: root's home, a fixed search path and the few names in
+    PASSED_ON from this process's own environment."""
+    kept = {
+        name: value
+        for name, value in os.environ.items()
+        if name in PASSED_ON or name.startswith(PASSED_ON_PREFIX)
     }
+    return {**kept, "HOME": ROOT_HOME, "PATH": SAFE_PATH}
 
 
 class Host:

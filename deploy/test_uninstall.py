@@ -216,18 +216,29 @@ class WithoutQuestionsTest(UninstallTestCase):
             self.assertEqual(uninstall.main(["--yes"], host), 1)
         self.assertEqual(host.said[-1], "error: [Errno 13] Permission denied")
 
-    def test_commands_do_not_see_settings_that_would_send_them_elsewhere(self) -> None:
-        stray = {"COMPOSE_PROJECT_NAME": "other", "DOCKER_HOST": "tcp://example.org:2375"}
+    def test_commands_get_a_small_environment_however_the_uninstaller_was_started(self) -> None:
+        stray = {
+            "COMPOSE_PROJECT_NAME": "other",
+            "DOCKER_HOST": "tcp://example.org:2375",
+            "XDG_CONFIG_HOME": "/srv/config",
+        }
+        callers = {"HOME": "/home/someone", "PATH": "/home/someone/bin:/usr/bin"}
+        passed = {"HTTPS_PROXY": "http://proxy.example.org", "LANG": "C.UTF-8"}
         real = uninstall.Host()
-        with mock.patch.dict(os.environ, {**stray, "HTTPS_PROXY": "http://proxy.example.org"}):
+        with mock.patch.dict(os.environ, {**stray, **callers, **passed}, clear=True):
             seen = uninstall.environment()
             for name in stray:
                 self.assertTrue(real.succeeds(["sh", "-c", f'test -z "${name}"']), name)
                 self.assertEqual(real.output(["sh", "-c", f'echo "${name}"']), "\n")
+            self.assertEqual(
+                real.output(["sh", "-c", 'echo "$HOME $PATH"']).split(),
+                [
+                    "/root",
+                    uninstall.SAFE_PATH,
+                ],
+            )
             real.run(["sh", "-c", 'test -z "$DOCKER_HOST" && test -n "$HTTPS_PROXY"'])
-        self.assertEqual(seen["HTTPS_PROXY"], "http://proxy.example.org")
-        self.assertEqual(seen["PATH"], os.environ["PATH"])
-        self.assertFalse(set(stray) & set(seen))
+        self.assertEqual(seen, {**passed, "HOME": "/root", "PATH": uninstall.SAFE_PATH})
 
 
 class WithQuestionsTest(UninstallTestCase):

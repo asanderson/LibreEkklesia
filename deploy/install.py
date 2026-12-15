@@ -20,9 +20,11 @@ script does, in order:
 5. Pulls the images by digest, writes /opt/libreekklesia/.env, keeping an earlier install's
    secret key and site address, and starts the bundle.
 
-Nothing on the server changes until every check in step 3 has passed: after a failed check a
-first install leaves no trace, and a running install is as it was. The script uses the standard
-library only, so it runs on a fresh server.
+Nothing of the server's packages, settings or containers changes until every check in step 3
+has passed. After a failed check a first install removes the folder it made, and a running
+install is as it was. All that can stay is cosign's own cache in root's home folder, and in an
+existing install a newer copy of cosign. The script uses the standard library only, so it runs
+on a fresh server.
 """
 
 import sys
@@ -31,7 +33,16 @@ import sys
 # with a module's name, such as argparse.py, would run as root. The guides start this script
 # with "python3 -I", which leaves that folder out. Started without it, the script takes the
 # folder out itself, before it imports anything else.
-if __name__ == "__main__" and not sys.flags.safe_path:
+
+
+def script_folder_is_searched(flags: object = sys.flags) -> bool:
+    """Whether Python put the script's folder on its module search path. "-I" keeps it off:
+    Python 3.11 and newer show that as safe_path, older ones only as isolated. An older Python
+    must get past this line too, to be told which system the installer needs."""
+    return not getattr(flags, "safe_path", getattr(flags, "isolated", False))
+
+
+if __name__ == "__main__" and script_folder_is_searched():
     del sys.path[0]
 
 import argparse
@@ -63,6 +74,7 @@ REGISTRY = "ghcr.io/asanderson"
 IMAGES = ("web", "caddy")
 # What a release carries for servers, with hashes in its signed release.json.
 KIT = ("compose.yaml", "install.py", "uninstall.py")
+UNINSTALLER = "uninstall.py"
 MANIFEST, BUNDLE = "release.json", "release.json.sigstore.json"
 MANIFEST_SCHEMA = 1
 
@@ -114,18 +126,30 @@ REDIRECTS = (301, 302, 307, 308)
 SMALL_FILE = 8 * 1024 * 1024
 COSIGN_FILE = 400 * 1024 * 1024
 DOWNLOAD_SECONDS = 900
-# Settings from root's own environment would outrank what the installer has checked: Compose
-# reads these names before .env, and Docker and cosign take addresses and trust settings from
-# them. Every command the installer runs gets the environment without them.
-UNSAFE_ENVIRONMENT = (
-    "COMPOSE_",
-    "COSIGN_",
-    "DJANGO_",
-    "DOCKER_",
-    "LIBREEKKLESIA_",
-    "SIGSTORE_",
-    "TUF_",
+# Every command the installer runs gets a small environment that is the same however the
+# installer was started: with sudo, with "sudo -E" or from a root shell. Settings from the
+# caller's environment would otherwise outrank what the installer has checked: Compose reads
+# its own names and the bundle's before .env, Docker and cosign take addresses and trust
+# settings from theirs, HOME and PATH decide which docker and which Compose plugin run, and apt
+# reads APT_CONFIG. What passes is the language, the terminal and a proxy, if the server needs
+# one to reach the network. A proxy cannot change what is installed: every file is checked
+# against a signature or a signed hash.
+ROOT_UID = 0
+ROOT_HOME = "/root"
+# Ubuntu's own search path for commands run with sudo.
+SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+PASSED_ON = (
+    "LANG",
+    "LANGUAGE",
+    "TERM",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
 )
+PASSED_ON_PREFIX = "LC_"
 
 
 class InstallError(Exception):
@@ -141,12 +165,22 @@ class Declined(InstallError):
 
 
 def environment(extra: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The environment for a command: this process's own, without the names in
-    UNSAFE_ENVIRONMENT, plus what the command needs."""
+    """The environment for a command: root's home, a fixed search path, the few names in
+    PASSED_ON from this process's own environment, and what the command needs."""
     kept = {
-        name: value for name, value in os.environ.items() if not name.startswith(UNSAFE_ENVIRONMENT)
+        name: value
+        for name, value in os.environ.items()
+        if name in PASSED_ON or name.startswith(PASSED_ON_PREFIX)
     }
-    return {**kept, **(extra or {})}
+    return {**kept, "HOME": ROOT_HOME, "PATH": SAFE_PATH, **(extra or {})}
+
+
+def roots_alone(found: os.stat_result) -> bool:
+    """Whether a file or a folder belongs to root and nobody else can write to it. A link's own
+    permissions say nothing, so for a link only its owner counts."""
+    if found.st_uid != ROOT_UID:
+        return False
+    return stat.S_ISLNK(found.st_mode) or not found.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
 
 
 class Host:
@@ -159,19 +193,37 @@ class Host:
         return self.root / absolute.lstrip("/")
 
     def is_root(self) -> bool:
-        return os.geteuid() == 0
+        return os.geteuid() == ROOT_UID
 
     def private(self, folder: pathlib.Path) -> bool:
-        """Whether folder is a folder that belongs to root and that only root can write to."""
+        """Whether folder is a real folder, not a link, that belongs to root with everything in
+        it, and nobody else can write to any of it."""
+
+        def stop(error: OSError) -> None:
+            raise error
+
         try:
-            found = folder.stat()
+            found = folder.lstat()
+            if not stat.S_ISDIR(found.st_mode) or not roots_alone(found):
+                return False
+            return all(
+                roots_alone(os.lstat(os.path.join(parent, name)))
+                for parent, folders, files in os.walk(folder, onerror=stop)
+                for name in (*folders, *files)
+            )
         except OSError:
             return False
-        return (
-            stat.S_ISDIR(found.st_mode)
-            and found.st_uid == 0
-            and not found.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-        )
+
+    def open_above(self, folder: pathlib.Path) -> pathlib.Path | None:
+        """The first folder above folder that someone other than root can change, if there is
+        one. Whoever can change it can put another folder in folder's place."""
+        for parent in folder.parents:
+            try:
+                if not roots_alone(parent.stat()):
+                    return parent
+            except OSError:
+                continue  # not there yet: the installer makes it, as root
+        return None
 
     def machine(self) -> str:
         return platform.machine()
@@ -235,7 +287,9 @@ class Host:
                 urllib.request.urlopen(request, timeout=60) as response,  # noqa: S310
                 destination.open("wb") as file,
             ):
-                while chunk := response.read(1024 * 1024):
+                # read1 returns what has arrived, so a slow sender cannot stretch the time
+                # limit by the length of one large read.
+                while chunk := response.read1(1024 * 1024):
                     size += len(chunk)
                     if size > limit:
                         raise InstallError(
@@ -380,14 +434,22 @@ def check_server(host: Host) -> None:
             "hand elsewhere."
         )
     # The installer trusts what it finds in its folder: an earlier install's settings, its
-    # record of the installed version and the copy of cosign. So nobody but root may be able to
-    # change them.
+    # record of the installed version, the scripts and the copy of cosign. So nobody but root
+    # may be able to change any of it, or to put another folder in its place.
     folder = host.path(INSTALL_DIR)
+    above = host.open_above(folder)
+    if above is not None:
+        raise InstallError(
+            f"{above} is above {INSTALL_DIR}, and someone other than root can change it. To "
+            f"make it root's alone: sudo chown root:root {above} && sudo chmod go-w {above}"
+        )
     if (folder.exists() or folder.is_symlink()) and not host.private(folder):
         raise InstallError(
-            f"{INSTALL_DIR} must be a folder that belongs to root and that only root can write "
-            f"to. To make it so: sudo chown root:root {INSTALL_DIR} && sudo chmod 755 "
-            f"{INSTALL_DIR}"
+            f"{INSTALL_DIR} must be a real folder that belongs to root, with everything in it, "
+            "and nobody else may be able to write to any of it: the installer trusts what it "
+            f"finds there. If you know every file in it: sudo chown -R root:root {INSTALL_DIR} "
+            f"&& sudo chmod -R go-w {INSTALL_DIR}. If you do not, move it aside and install "
+            f"afresh: sudo mv {INSTALL_DIR} {INSTALL_DIR}.old"
         )
 
 
@@ -398,7 +460,7 @@ def installed_version(host: Host) -> str | None:
         return None
     try:
         version = json.loads(path.read_text()).get("version")
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
         version = None
     if not isinstance(version, str) or VERSION.fullmatch(version) is None:
         raise InstallError(f"{path} is damaged: it names no version.")
@@ -476,7 +538,7 @@ def summary(host: Host, plan: Plan) -> list[str]:
         "  - install Docker from Ubuntu's packages, if Docker Compose is missing",
         f"  - turn on automatic security updates ({restart})",
         f"  - install {release} in {INSTALL_DIR}"
-        + (f", over version {earlier}" if earlier else ""),
+        + (f" (version {earlier} is on record there)" if earlier else ""),
         f"  - serve the site at https://{plan.site}/",
     ]
 
@@ -566,7 +628,7 @@ def file_hash(path: pathlib.Path) -> str:
 def api(host: Host, path: str) -> Any:
     try:
         return json.loads(host.fetch(f"{API}{path}"))
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise InstallError(f"GitHub's answer for {path} was not JSON.") from error
 
 
@@ -713,7 +775,7 @@ def fetch_release(
         ) from None
     try:
         unchecked = json.loads((folder / MANIFEST).read_text())
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise InstallError(f"The release.json of {tag} is not JSON.") from error
     options = identity(tag, signing_commit(unchecked, tag))
     cosign_check(
@@ -777,6 +839,15 @@ def compose(host: Host, *arguments: str) -> list[str]:
         str(folder / ".env"),
         *arguments,
     ]
+
+
+def place_uninstaller(host: Host, staged: pathlib.Path) -> None:
+    """Put the checked uninstaller in the install folder, unless one is there. It goes in before
+    anything else on the server changes, so that an install that fails at a later step can be
+    taken off again."""
+    target = host.path(INSTALL_DIR) / UNINSTALLER
+    if not target.exists():
+        shutil.copyfile(staged / UNINSTALLER, target)
 
 
 def pull(host: Host, manifest: Mapping[str, Any]) -> None:
@@ -843,9 +914,10 @@ def install(host: Host, options: Options) -> None:
     tag = find_release(host, plan)
     version = tag.removeprefix("v")
     if earlier and version_key(version) < version_key(earlier):
+        # The record is an install's, or what an uninstall kept with the data.
         raise InstallError(
-            f"This server runs version {earlier}. Only the same or a newer version can be "
-            f"installed over it, and {tag} is older. Nothing was changed."
+            f"Version {earlier} is on record for this server. Only the same or a newer version "
+            f"can be installed over it, and {tag} is older. Nothing was changed."
         )
     folder = host.path(INSTALL_DIR)
     fresh = not folder.exists()
@@ -859,6 +931,7 @@ def install(host: Host, options: Options) -> None:
             manifest = fetch_release(host, cosign, tag, staged)
             # Every check has passed. Only now does the server change.
             checked = True
+            place_uninstaller(host, staged)
             host.say("Preparing the server: Docker and automatic security updates.")
             prepare_server(host, plan)
             host.say(f"Starting LibreEkklesia {version}.")
@@ -878,6 +951,17 @@ def install(host: Host, options: Options) -> None:
         host.say("The first visit can take a minute while the certificate is issued.")
     host.say(f"Everything is in {INSTALL_DIR}. docs/administration.md is the guide from here.")
     host.say(f"To remove it: sudo python3 -I {INSTALL_DIR}/uninstall.py")
+
+
+def say_how_to_undo(host: Host) -> None:
+    """After a fault: if a first install got past its checks and then stopped, say how to take
+    off what it did. The uninstaller is there and no release is on record yet."""
+    folder = host.path(INSTALL_DIR)
+    if (folder / UNINSTALLER).is_file() and not (folder / MANIFEST).is_file():
+        host.say(
+            "The install is unfinished. Run the installer again once the cause is fixed, or take "
+            f"off what it did so far: sudo python3 -I {INSTALL_DIR}/uninstall.py"
+        )
 
 
 def parser() -> argparse.ArgumentParser:
@@ -948,17 +1032,21 @@ def main(argv: Sequence[str] | None = None, host: Host | None = None) -> int:
         return 1
     except InstallError as error:
         host.say(f"error: {error}")
+        say_how_to_undo(host)
         return 1
     except subprocess.CalledProcessError as error:
         host.say(f"error: this command failed: {' '.join(map(str, error.cmd))}")
+        say_how_to_undo(host)
         return 1
     except (KeyboardInterrupt, EOFError):
         host.say()
         host.say("Stopped.")
+        say_how_to_undo(host)
         return 130
     except (OSError, http.client.HTTPException) as error:
         # A full disk, a file that cannot be written, a broken connection: said plainly.
         host.say(f"error: {error}")
+        say_how_to_undo(host)
         return 1
     return 0
 

@@ -5,6 +5,7 @@ import hashlib
 import http.server
 import importlib
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -14,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import types
 import unittest
 import urllib.error
 from collections.abc import Iterator, Mapping, Sequence
@@ -95,7 +98,9 @@ class FakeHost(install.Host):
         self.said: list[str] = []
         self.root_user = True
         self.private_folder = True
+        self.open_folder: pathlib.Path | None = None
         self.cpu = "x86_64"
+        self.interrupt: str | None = None  # the operator presses Ctrl-C at this download
         os_release = self.path(install.OS_RELEASE)
         os_release.parent.mkdir(parents=True, exist_ok=True)
         os_release.write_text(UBUNTU)
@@ -105,6 +110,9 @@ class FakeHost(install.Host):
 
     def private(self, folder: pathlib.Path) -> bool:
         return self.private_folder
+
+    def open_above(self, folder: pathlib.Path) -> pathlib.Path | None:
+        return self.open_folder
 
     def machine(self) -> str:
         return self.cpu
@@ -149,6 +157,8 @@ class FakeHost(install.Host):
         self, url: str, destination: pathlib.Path, *, limit: int = install.SMALL_FILE
     ) -> str:
         self.limits[url] = limit
+        if url == self.interrupt:
+            raise KeyboardInterrupt
         if url not in self.pages:
             raise install.NotFound(f"{url} was not found.")
         destination.write_bytes(self.pages[url])
@@ -215,12 +225,21 @@ class ServerTest(InstallTestCase):
         host.folder.mkdir(parents=True)
         (host.folder / ".env").write_text("LIBREEKKLESIA_HOST=someone-elses.example.org\n")
         host.private_folder = False
-        self.refused(host, "must be a folder that belongs to root and that only root can write")
+        self.refused(host, "must be a real folder that belongs to root, with everything in it")
+        self.assertIn("If you do not, move it aside and install afresh", host.output)
+        self.assertEqual(host.commands, [])
 
     def test_a_server_without_the_folder_needs_no_such_check(self) -> None:
         host = self.host()
         host.private_folder = False
         self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 0, host.output)
+
+    def test_a_folder_above_that_others_can_change_is_refused(self) -> None:
+        host = self.host()
+        host.open_folder = pathlib.Path("/opt")
+        self.refused(host, "/opt is above /opt/libreekklesia, and someone other than root can")
+        self.assertEqual(host.commands, [])
+        self.assertFalse(host.folder.exists())
 
 
 class QuestionsTest(InstallTestCase):
@@ -364,7 +383,9 @@ class ChecksTest(InstallTestCase):
         self.assertIn(message, host.output)
         self.assertEqual(host.lines("docker"), [])
         self.assertEqual(host.lines("apt-get"), [])
-        self.assertEqual(host.lines("systemctl"), [])
+        # Docker and systemctl are first asked about once the checks have passed.
+        self.assertEqual(host.probes, [])
+        self.assertNotIn("The install is unfinished", host.output)
         self.assertFalse(host.path(install.APT_CONF).exists())
         self.assertFalse(host.folder.exists())
 
@@ -405,6 +426,15 @@ class ChecksTest(InstallTestCase):
                 host = self.host(pages=release(**changes))
                 self.nothing_installed(host, "doesn't have the expected shape")
 
+    def test_a_release_json_that_is_not_json_is_refused(self) -> None:
+        for served in (b"not json", b"[" * 200_000):
+            with self.subTest(served=served[:8]):
+                root = pathlib.Path(tempfile.mkdtemp(dir=self.root))
+                pages = {**release(), f"{DOWNLOADS}/v0.1.0/release.json": served}
+                host = FakeHost(root, pages=pages)
+                self.nothing_installed(host, "The release.json of v0.1.0 is not JSON.")
+                self.assertEqual(host.commands, [])
+
     def test_a_newer_kind_of_release_json_asks_for_a_newer_installer(self) -> None:
         self.nothing_installed(
             self.host(pages=release(schema=2)), "needs a newer installer than this one"
@@ -419,6 +449,15 @@ class ChecksTest(InstallTestCase):
         host = self.host(pages={**release(), install.COSIGN_URL: b"another binary"})
         self.nothing_installed(host, "not the pinned sha256:")
         self.assertEqual(host.commands, [])
+
+    def test_stopping_during_the_checks_leaves_a_first_install_without_a_trace(self) -> None:
+        host = self.host()
+        host.interrupt = f"{DOWNLOADS}/v0.1.0/compose.yaml"
+        self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 130)
+        self.assertEqual(host.said[-1], "Stopped.")
+        self.assertEqual(host.probes, [])
+        self.assertFalse(host.path(install.APT_CONF).exists())
+        self.assertFalse(host.folder.exists())
 
     def test_every_check_passes_before_the_server_changes(self) -> None:
         host = self.host(missing=["docker compose version"])
@@ -597,7 +636,7 @@ class StartTest(InstallTestCase):
         self.install(self.host(pages=release("0.2.0")), "--yes", "--version", "0.2.0")
         host = self.host()
         self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
-        self.assertIn("This server runs version 0.2.0", host.output)
+        self.assertIn("Version 0.2.0 is on record for this server", host.output)
         self.assertEqual(host.commands, [])
 
     def test_an_older_release_is_refused_over_data_an_uninstall_kept(self) -> None:
@@ -606,7 +645,7 @@ class StartTest(InstallTestCase):
         host = self.host()
         self.assertFalse((host.folder / "compose.yaml").exists())
         self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
-        self.assertIn("This server runs version 0.2.0", host.output)
+        self.assertIn("Version 0.2.0 is on record for this server", host.output)
         self.assertEqual(host.commands, [])
         again = self.host(pages=release("0.2.0"))
         self.assertEqual(self.install(again, "--yes", "--version", "0.2.0"), 0, again.output)
@@ -624,9 +663,40 @@ class StartTest(InstallTestCase):
         host = self.host(pages=release("0.2.0"), failing=[" up --detach"])
         self.assertEqual(self.install(host, "--yes", "--version", "0.2.0"), 1)
         self.assertIn("The containers did not start", host.output)
+        self.assertNotIn("The install is unfinished", host.output)
         self.assertEqual(json.loads((host.folder / "release.json").read_text())["version"], "0.1.0")
         again = self.host()
         self.assertEqual(self.install(again, "--yes", "--version", "0.1.0"), 0, again.output)
+
+    def test_a_first_install_that_fails_after_the_checks_can_be_undone(self) -> None:
+        for failing, message, started in (
+            (f"{APT_GET} install", "this command failed: apt-get", False),
+            ("docker pull", "this command failed: docker pull", False),
+            (" up --detach", "The containers did not start", True),
+        ):
+            with self.subTest(failing=failing):
+                root = pathlib.Path(tempfile.mkdtemp(dir=self.root))
+                host = FakeHost(root, failing=[failing], missing=["docker compose version"])
+                self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
+                self.assertIn(message, host.output)
+                # The server has changed by now, so what is there stays, the uninstaller first.
+                self.assertEqual((host.folder / "uninstall.py").read_bytes(), KIT["uninstall.py"])
+                self.assertIn(
+                    "take off what it did so far: sudo python3 -I /opt/libreekklesia/uninstall.py",
+                    host.said[-1],
+                )
+                self.assertIs((host.folder / ".env").exists(), started)
+                self.assertIs((host.folder / "compose.yaml").exists(), started)
+                self.assertFalse((host.folder / "release.json").exists())
+
+    def test_the_summary_names_the_version_on_record(self) -> None:
+        self.install(self.host(), "--yes", "--version", "0.1.0")
+        host = self.host(pages=release("0.2.0"), answers=["", "", "n"])
+        self.assertEqual(self.install(host, "--version", "0.2.0"), 1)
+        self.assertIn(
+            "  - install version 0.2.0 in /opt/libreekklesia (version 0.1.0 is on record there)",
+            host.output,
+        )
 
     def test_a_web_server_that_does_not_answer_is_an_error(self) -> None:
         host = self.host(failing=["port 80"])
@@ -649,11 +719,23 @@ class ErrorsTest(InstallTestCase):
         self.assertEqual(host.said, ["", "Stopped."])
 
 
+def found(mode: int, owner: int) -> os.stat_result:
+    """What stat gives for a file or a folder of this kind, mode and owner."""
+    return os.stat_result((mode, 0, 0, 1, owner, 0, 0, 0, 0, 0))
+
+
 class Response(io.BytesIO):
     """What urlopen returns, as far as the installer uses it."""
 
     def __enter__(self) -> "Response":
         return self
+
+
+class Trickle(Response):
+    """A sender that lets one byte through at a time."""
+
+    def read1(self, size: int | None = -1, /) -> bytes:
+        return super().read1(1)
 
 
 class RealHostTest(unittest.TestCase):
@@ -697,6 +779,17 @@ class RealHostTest(unittest.TestCase):
             self.assertRaisesRegex(install.InstallError, "took longer than"),
         ):
             self.download(Response(b"slow"))
+        self.assertFalse(self.target.exists())
+
+    def test_a_slow_sender_cannot_stretch_the_time_limit(self) -> None:
+        # The clock moves a second with every look at it, and the sender gives a byte at a time:
+        # the download must stop at the limit, not wait for a megabyte to fill.
+        with (
+            mock.patch.object(install, "DOWNLOAD_SECONDS", 3),
+            mock.patch.object(time, "monotonic", side_effect=itertools.count()),
+            self.assertRaisesRegex(install.InstallError, "took longer than"),
+        ):
+            self.download(Trickle(b"x" * 100))
         self.assertFalse(self.target.exists())
 
     def test_an_address_that_is_not_there_is_told_apart_from_other_faults(self) -> None:
@@ -761,26 +854,89 @@ class RealHostTest(unittest.TestCase):
         with mock.patch.object(install, "HTTP_PORT", 1):
             self.assertFalse(self.host.redirects_to_https("church.example.org"))
 
-    def test_a_folder_is_private_when_it_is_roots_and_only_root_can_write_to_it(self) -> None:
-        def found(mode: int, owner: int) -> os.stat_result:
-            return os.stat_result((mode, 0, 0, 1, owner, 0, 0, 0, 0, 0))
-
+    def test_roots_alone_means_roots_and_not_writable_by_anybody_else(self) -> None:
         for mode, owner, expected in (
             (stat.S_IFDIR | 0o755, 0, True),
             (stat.S_IFDIR | 0o700, 0, True),
+            (stat.S_IFREG | 0o600, 0, True),
             (stat.S_IFDIR | 0o775, 0, False),
             (stat.S_IFDIR | 0o757, 0, False),
+            (stat.S_IFDIR | 0o1777, 0, False),
+            (stat.S_IFREG | 0o664, 0, False),
             (stat.S_IFDIR | 0o755, 1000, False),
-            (stat.S_IFREG | 0o644, 0, False),
+            (stat.S_IFLNK | 0o777, 0, True),
+            (stat.S_IFLNK | 0o777, 1000, False),
         ):
-            with (
-                self.subTest(mode=oct(mode), owner=owner),
-                mock.patch.object(pathlib.Path, "stat", return_value=found(mode, owner)),
-            ):
-                self.assertIs(self.host.private(self.folder), expected)
-        self.assertFalse(self.host.private(self.folder / "missing"))
+            with self.subTest(mode=oct(mode), owner=owner):
+                self.assertIs(install.roots_alone(found(mode, owner)), expected)
 
-    def test_commands_do_not_see_settings_that_would_outrank_the_checked_ones(self) -> None:
+    def tree(self) -> pathlib.Path:
+        """A folder as an install leaves it, owned by whoever runs the tests."""
+        top = self.folder / "libreekklesia"
+        (top / "bin").mkdir(parents=True)
+        for name, mode in (("compose.yaml", 0o644), (".env", 0o600), ("bin/cosign", 0o755)):
+            (top / name).write_text("content")
+            (top / name).chmod(mode)
+        for folder in (top, top / "bin"):
+            folder.chmod(0o755)
+        return top
+
+    def test_a_folder_is_private_only_with_everything_in_it(self) -> None:
+        # Whoever runs the tests stands in for root.
+        with mock.patch.object(install, "ROOT_UID", os.getuid()):
+            top = self.tree()
+            self.assertTrue(self.host.private(top))
+            (top / "link").symlink_to("/etc/passwd")
+            self.assertTrue(self.host.private(top), "a link of root's own")
+            for name, mode, why in (
+                ("bin/cosign", 0o775, "a file in a folder below that the group can write to"),
+                ("bin", 0o757, "a folder below that others can write to"),
+                (".env", 0o606, "a file that others can write to"),
+                (".", 0o775, "the folder itself"),
+            ):
+                with self.subTest(why=why):
+                    before = stat.S_IMODE((top / name).stat().st_mode)
+                    (top / name).chmod(mode)
+                    self.assertFalse(self.host.private(top))
+                    (top / name).chmod(before)
+                    self.assertTrue(self.host.private(top))
+            link = self.folder / "linked"
+            link.symlink_to(top)
+            self.assertFalse(self.host.private(link), "a link in the folder's place")
+            self.assertFalse(self.host.private(top / "compose.yaml"), "a file")
+            self.assertFalse(self.host.private(self.folder / "missing"))
+        with mock.patch.object(install, "ROOT_UID", os.getuid() + 1):
+            self.assertFalse(self.host.private(top), "someone else's files")
+
+    def test_a_folder_above_that_others_can_change_is_found(self) -> None:
+        folder = pathlib.Path("/opt/libreekklesia")
+        for above, expected in (
+            ({"/opt": found(stat.S_IFDIR | 0o755, 0), "/": found(stat.S_IFDIR | 0o755, 0)}, None),
+            ({"/opt": found(stat.S_IFDIR | 0o775, 0), "/": found(stat.S_IFDIR | 0o755, 0)}, "/opt"),
+            ({"/opt": found(stat.S_IFDIR | 0o755, 7), "/": found(stat.S_IFDIR | 0o755, 0)}, "/opt"),
+            ({"/opt": found(stat.S_IFDIR | 0o755, 0), "/": found(stat.S_IFDIR | 0o777, 0)}, "/"),
+            ({"/": found(stat.S_IFDIR | 0o755, 0)}, None),  # /opt is not there yet
+        ):
+
+            def stats(
+                path: pathlib.Path,
+                above: Mapping[str, os.stat_result] = above,
+                **_: object,
+            ) -> os.stat_result:
+                if str(path) not in above:
+                    raise FileNotFoundError(str(path))
+                return above[str(path)]
+
+            with (
+                self.subTest(above={name: oct(each.st_mode) for name, each in above.items()}),
+                mock.patch.object(pathlib.Path, "stat", autospec=True, side_effect=stats),
+            ):
+                found_above = self.host.open_above(folder)
+                self.assertEqual(found_above and str(found_above), expected)
+
+    def test_commands_get_the_same_small_environment_however_the_installer_was_started(
+        self,
+    ) -> None:
         stray = {
             "COMPOSE_FILE": "/srv/other.yaml",
             "LIBREEKKLESIA_WEB_IMAGE": "example.org/other",
@@ -789,17 +945,49 @@ class RealHostTest(unittest.TestCase):
             "COSIGN_EXPERIMENTAL": "1",
             "SIGSTORE_ROOT_FILE": "/srv/root.pem",
             "TUF_ROOT": "/srv/tuf",
-            "HTTPS_PROXY": "http://proxy.example.org:3128",
+            "APT_CONFIG": "/srv/apt.conf",
+            "PYTHONPATH": "/srv/python",
+            "XDG_CONFIG_HOME": "/srv/config",
+            "SSL_CERT_FILE": "/srv/ca.pem",
         }
-        with mock.patch.dict(os.environ, stray):
+        passed = {
+            "HTTPS_PROXY": "http://proxy.example.org:3128",
+            "no_proxy": "localhost",
+            "LANG": "C.UTF-8",
+            "LC_MESSAGES": "C",
+            "TERM": "xterm",
+        }
+        callers = {"HOME": "/home/someone", "PATH": "/home/someone/bin:/usr/bin"}
+        with mock.patch.dict(os.environ, {**stray, **passed, **callers}, clear=True):
             seen = install.environment({"DEBIAN_FRONTEND": "noninteractive"})
             for name in stray:
-                unset = self.host.succeeds(["sh", "-c", f'test -z "${name}"'])
-                self.assertIs(unset, name != "HTTPS_PROXY", name)
-        self.assertEqual(seen["HTTPS_PROXY"], "http://proxy.example.org:3128")
-        self.assertEqual(seen["DEBIAN_FRONTEND"], "noninteractive")
-        self.assertEqual(seen["PATH"], os.environ["PATH"])
-        self.assertFalse(set(stray) - {"HTTPS_PROXY"} & set(seen))
+                self.assertTrue(self.host.succeeds(["sh", "-c", f'test -z "${name}"']), name)
+            for name, value in {**passed, "HOME": "/root", "PATH": install.SAFE_PATH}.items():
+                same = self.host.succeeds(["sh", "-c", f'test "${name}" = "$1"', "sh", value])
+                self.assertTrue(same, name)
+            # run() is the one that pulls images and starts Compose.
+            self.host.run(
+                ["sh", "-c", 'test -z "$COMPOSE_FILE$DOCKER_HOST" && test "$HOME$MORE" = /rootyes'],
+                env={"MORE": "yes"},
+            )
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.host.run(["sh", "-c", 'test -n "$COMPOSE_FILE"'])
+        self.assertEqual(
+            seen,
+            {
+                **passed,
+                "HOME": "/root",
+                "PATH": install.SAFE_PATH,
+                "DEBIAN_FRONTEND": "noninteractive",
+            },
+        )
+
+    def test_both_scripts_give_their_commands_the_same_environment(self) -> None:
+        for name in ("ROOT_HOME", "SAFE_PATH", "PASSED_ON", "PASSED_ON_PREFIX"):
+            self.assertEqual(getattr(install, name), getattr(uninstall, name), name)
+        callers = {"DOCKER_HOST": "tcp://example.org:2375", "LANG": "C", "HOME": "/home/someone"}
+        with mock.patch.dict(os.environ, callers, clear=True):
+            self.assertEqual(install.environment(), uninstall.environment())
 
 
 class SearchPathTest(unittest.TestCase):
@@ -828,6 +1016,19 @@ class SearchPathTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn(f"usage: {script}", result.stdout)
                     self.assertNotIn("PLANTED", result.stdout + result.stderr)
+
+    def test_every_python_is_asked_in_the_way_it_can_answer(self) -> None:
+        for flags, searched, python in (
+            ({"safe_path": True, "isolated": 1}, False, "3.11 or newer, with -I"),
+            ({"safe_path": True, "isolated": 0}, False, "3.11 or newer, with -P"),
+            ({"safe_path": False, "isolated": 0}, True, "3.11 or newer, plain"),
+            ({"isolated": 1}, False, "3.10, with -I"),
+            ({"isolated": 0}, True, "3.10, plain"),
+        ):
+            for script in (install, uninstall):
+                with self.subTest(python=python, script=script.__name__):
+                    found = script.script_folder_is_searched(types.SimpleNamespace(**flags))
+                    self.assertIs(found, searched)
 
 
 if __name__ == "__main__":
