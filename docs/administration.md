@@ -77,7 +77,7 @@ sudo apt-get upgrade
 
 ## Back up and restore by hand
 
-0.1 has no backup feature, and it holds no church data yet. Automatic, encrypted backups with a restore test in the web admin are planned for the first feature release (`plan.md`, D1-03). Until then, this is how to copy an install's data and bring it back. The site is away while the copy is made.
+0.1 has no backup feature, and it holds no church data yet. Automatic, encrypted backups with a restore test in the web admin are planned with the public site, the plan's drop 1 (`plan.md`, D1-03). Until then, this is how to copy an install's data and bring it back. The site is away while the copy is made.
 
 Back up. Checked:
 
