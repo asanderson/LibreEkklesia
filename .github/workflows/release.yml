@@ -344,10 +344,10 @@ jobs:
         if: always()
         run: docker logout ghcr.io
 
-  # The release must install on a server from its own kit (docs/installation.md): the installer
-  # is downloaded from the release and run as an operator would run it, on the supported system,
-  # Ubuntu 24.04. The runner has Docker already, so Ubuntu's Docker packages are not tried here.
-  # If this job fails, pull the release (docs/releasing.md).
+  # The release must install on a server (docs/installation.md): the installer is fetched and
+  # run as an operator would do it, on the supported system, Ubuntu 24.04. The runner has Docker
+  # already, so Ubuntu's Docker packages are not tried here. If this job fails, pull the release
+  # (docs/releasing.md); until it has passed, Promote leaves the release on the pilot channel.
   install:
     name: Install the release
     if: github.event_name == 'release'
@@ -359,14 +359,35 @@ jobs:
       TAG: ${{ github.event.release.tag_name }}
       FOLDER: /opt/libreekklesia
       VOLUMES: label=com.docker.compose.project=libreekklesia
+      FILES: https://raw.githubusercontent.com/${{ github.repository }}
     steps:
-      - name: Download the installer from the release
+      # From the repository at the release's tag, as the guide says: a tag cannot be made or
+      # moved without the owner's key, while a file attached to a release can be replaced by
+      # anyone who may edit releases.
+      - name: Download the installer as an operator would
         run: |
           curl --silent --show-error --fail --location --remote-name \
-            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/install.py"
+            "$FILES/refs/tags/$TAG/deploy/install.py"
+
+      # This job runs the file as root, in the run that signed the release. So it must be the
+      # installer of the commit this run was started for, byte for byte.
+      - name: Check that it is this commit's installer
+        run: |
+          curl --silent --show-error --fail --location --output expected.py \
+            "$FILES/$GITHUB_SHA/deploy/install.py"
+          cmp install.py expected.py
+
+      # GitHub's runner image lets every user write to /opt. On a server /opt is root's alone,
+      # and the installer refuses anything else: whoever can change /opt could put another
+      # folder in the install's place (deploy/install.py, check_server). These are the two
+      # commands the installer's message names.
+      - name: Make /opt root's alone, as it is on a server
+        run: |
+          stat --format 'before: %U:%G %a %n' /opt
+          sudo chown root:root /opt && sudo chmod go-w /opt
 
       - name: Install the release as an operator would
-        run: sudo python3 install.py --yes --version "$TAG"
+        run: sudo python3 -I install.py --yes --version "$TAG"
 
       - name: Check that the site answers
         run: |
@@ -378,8 +399,10 @@ jobs:
           curl --silent --show-error --fail --insecure --output /dev/null https://localhost/app/
           sudo docker compose --project-directory "$FOLDER" ps
 
+      # That copy came from the release's files, and the installer checked it against the hash
+      # in the signed release.json before it kept it.
       - name: Install it again over itself, with the installer the release left on the server
-        run: sudo python3 "$FOLDER/install.py" --yes --version "$TAG"
+        run: sudo python3 -I "$FOLDER/install.py" --yes --version "$TAG"
 
       - name: Show the logs
         if: failure()
@@ -387,10 +410,10 @@ jobs:
 
       - name: Uninstall and keep the data, then delete the data
         run: |
-          sudo python3 "$FOLDER/uninstall.py" --yes
+          sudo python3 -I "$FOLDER/uninstall.py" --yes
           kept=$(sudo docker volume ls --quiet --filter "$VOLUMES")
           test -n "$kept"
-          sudo python3 "$FOLDER/uninstall.py" --yes --delete-data
+          sudo python3 -I "$FOLDER/uninstall.py" --yes --delete-data
           left=$(sudo docker volume ls --quiet --filter "$VOLUMES")
           test -z "$left"
           test ! -e "$FOLDER"

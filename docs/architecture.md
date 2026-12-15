@@ -159,11 +159,14 @@ sequenceDiagram
     RW->>SIG: sign the images and release.json, with no stored key
     RW->>GH: attach release.json, its signature, bills of materials, install kit
     RW->>RW: install the release on a fresh runner, then remove it
-    Note over GH: 3 days later the Promote workflow makes it the latest release, which is the public channel
+    Note over GH: 3 days later, if the whole run passed, the Promote workflow makes it the latest release, the public channel
+    SRV->>GH: operator downloads the installer from the repository at the release's tag
     SRV->>GH: installer downloads release.json and its signature
     SRV->>SIG: check who signed, for which tag and commit
     SRV->>GH: download the release's files, check each against its signed hash
-    SRV->>REG: check each image's signature, then pull it by digest
+    SRV->>REG: check each image's signature
+    Note over SRV: every check has passed, and only now does the server change
+    SRV->>REG: pull the images by digest
     SRV->>SRV: start the bundle
 ```
 
@@ -171,7 +174,8 @@ Three properties matter here:
 
 - **Reproducible.** Two builds of one commit give the same images, bit for bit, and every pull request proves it. Anyone can rebuild a release and compare.
 - **Signed without a key to steal.** The Release workflow signs with a short-lived identity that names the workflow, the repository, the tag and the commit. A server accepts a release only if all four match.
-- **Checked before use.** The installer verifies the release's signature, then the hash of every file and the signature of every image, before it touches a running install's containers or files.
+- **Checked before use.** The installer verifies the release's signature, then the hash of every file and the signature of every image, before it changes anything on the server: its packages, its settings or a running install.
+- **A first copy that others cannot change.** The installer cannot check itself, so a new server takes it from the repository at the release's tag, which only the owner's release key can make or move. The files attached to a release are not used for that first copy: anyone who may edit a release can replace one.
 
 Updates on a timer are the next piece (`plan.md`, P0-14):
 
@@ -199,7 +203,8 @@ Every change goes through a pull request, and these checks run on it. The rulese
 | Backend | Lint, strict types and tests for the Python code, the tools and the server scripts. One test compares the committed API description with the API. |
 | Browser app | Lint, type check, tests, a build, and a check that the app's API types match the committed API description |
 | Dependency audit | Known vulnerabilities in the Python and JavaScript dependencies, also nightly |
-| Compose smoke test | Builds the bundle, starts it, and checks it from the outside; then runs the administration guide's commands, with a backup and a restore |
+| Compose smoke test | Builds the bundle, starts it, and checks it from the outside; then runs the administration guide's commands, with a backup and two restores |
+| Installer rehearsal | On a fresh Ubuntu 24.04 runner, runs the installer's own steps after its signature checks, twice, with images built from the commit, then the uninstaller both ways. A release's signatures and the pull by digest need a release, so the Release workflow's own test install covers those. |
 | Page checks | Opens every page in a browser. Tests it against the automated WCAG 2.2 A and AA rules at a desktop and a phone width, and checks that it works under the real content security policy and loads nothing from another origin |
 | ZAP baseline | A passive security scan of the running bundle |
 | Image scan | Fails on a vulnerability rated high or critical for which a fix exists, in either container image |
@@ -228,6 +233,7 @@ The main choices, with the reason that the record gives for each. Where the reco
 | Releases reach the pilot first, the public 3 days later | A release can be pulled before other installs take it | §8 |
 | Ubuntu 24.04 LTS as the one supported server | Every release is test-installed on the system churches run | §10, §12 |
 | Install scripts in Python, standard library only | Tested and type-checked like the rest; nothing to install first | §10 |
+| The installer checks everything before it changes the server, and a new server takes it from the repository at the release's tag | A failed check must leave the server as it was. A file attached to a release can be replaced by anyone who may edit the release; a tag cannot be moved without the owner's key. | §10 (15 December 2026) |
 | No third-party content on any page | Security rule 3; enforced by the content security policy and checked on every page | `scope-decisions.md` §4 |
 | AGPL-3.0 | The record states no reason. What the license requires: whoever runs a changed version for other people must offer them its source, which the app's footer links to. | `scope-decisions.md` §2 |
 
@@ -237,7 +243,7 @@ The main choices, with the reason that the record gives for each. Where the reco
 |---|---|
 | `backend/` | The Django project: settings, the API, the task worker, tests |
 | `frontend/` | The browser app, its tests and the page checks |
-| `deploy/` | The two Dockerfiles, Caddy's configuration, the smoke test, and the install and uninstall scripts |
+| `deploy/` | The two Dockerfiles, Caddy's configuration, the smoke test, the install and uninstall scripts, and the rehearsal that CI runs them with |
 | `tools/` | Release tooling and checks that run in CI |
 | `docs/` | Decisions, the plan and the guides |
 | `.github/` | The workflows |

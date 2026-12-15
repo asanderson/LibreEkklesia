@@ -19,9 +19,11 @@ jobs:
     name: Promote releases
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    # Edits the chosen release: no longer a pre-release, and the latest one.
+    # Edits the chosen release: no longer a pre-release, and the latest one. Reads how the
+    # Release workflow's run for it ended.
     permissions:
       contents: write
+      actions: read
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,8 +33,8 @@ jobs:
       - name: Install cosign
         uses: ./.github/actions/cosign
 
-      # Checks the signature on the release's release.json, and that its commit is on main,
-      # before it promotes anything.
+      # Checks the signature on the release's release.json, that its commit is on main, and
+      # that the Release workflow's run for it finished well, before it promotes anything.
       - name: Promote the pilot's release once it has been there 3 days
         env:
           GH_TOKEN: ${{ github.token }}

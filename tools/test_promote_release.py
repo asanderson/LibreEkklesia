@@ -108,16 +108,37 @@ class ReplacedTest(unittest.TestCase):
             promote_release.replaced([], "latest")
 
 
+def run(tag: str, number: int = 1, conclusion: str | None = "success") -> dict[str, Any]:
+    """A run of the Release workflow for a release, as GitHub lists it."""
+    return {
+        "head_branch": tag,
+        "head_sha": COMMIT,
+        "run_number": number,
+        "status": "completed" if conclusion else "in_progress",
+        "conclusion": conclusion,
+    }
+
+
 class FakeApi:
-    def __init__(self, releases: list[dict[str, Any]], *, on_main: bool = True) -> None:
+    def __init__(
+        self,
+        releases: list[dict[str, Any]],
+        *,
+        on_main: bool = True,
+        runs: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.releases = releases
         self.status = "ahead" if on_main else "diverged"
+        # Unless a test says otherwise, every release's run of the workflow finished well.
+        self.runs = [run(str(each["tag_name"])) for each in releases] if runs is None else runs
         self.calls: list[tuple[str, str, Mapping[str, object] | None]] = []
 
     def __call__(self, method: str, path: str, body: Mapping[str, object] | None) -> Any:
         self.calls.append((method, path, body))
         if method == "GET" and "/compare/" in path:
             return {"status": self.status}
+        if method == "GET" and "/actions/workflows/release.yml/runs?" in path:
+            return {"total_count": len(self.runs), "workflow_runs": self.runs}
         if method == "GET":
             page = int(path.rsplit("page=", 1)[1])
             size = promote_release.PAGE_SIZE
@@ -210,6 +231,58 @@ class MainTest(unittest.TestCase):
             api.calls[-1][:2], ("GET", f"/repos/asanderson/LibreEkklesia/compare/{COMMIT}...main")
         )
 
+    def test_a_release_whose_test_install_failed_stays_on_the_pilot(self) -> None:
+        for runs, why, found in (
+            ([run("v0.1.0", conclusion="failure")], "a failed job", "run 1 ended in failure"),
+            ([run("v0.1.0", conclusion=None)], "still running", "run 1 is in_progress"),
+            (
+                [run("v0.1.0", 1), run("v0.1.0", 2, "failure")],
+                "published again, and that failed",
+                "run 2 ended in failure",
+            ),
+            (
+                [run("v0.0.9")],
+                "another release's run",
+                "no run was found (runs of its commit name v0.0.9)",
+            ),
+            (
+                [run("v0.1.0", 1, "failure"), {**run("v0.1.0", 2), "head_branch": None}],
+                "a run that names it failed, and one that names nothing passed",
+                "run 1 ended in failure",
+            ),
+            ([], "no run at all", "no run was found."),
+        ):
+            with self.subTest(why=why):
+                api = FakeApi([release("v0.1.0")], runs=runs)
+                status, output = self.run_main(api)
+                self.assertEqual(status, 1)
+                self.assertIn("v0.1.0 stays on the pilot channel", output)
+                self.assertIn("has not finished well, its test install included", output)
+                self.assertIn(found, output)
+                self.assertEqual({call[0] for call in api.calls}, {"GET"})
+                self.assertEqual(
+                    api.calls[-1][1],
+                    "/repos/asanderson/LibreEkklesia/actions/workflows/release.yml/runs"
+                    f"?event=release&head_sha={COMMIT}&per_page=100",
+                )
+
+    def test_a_run_that_names_no_branch_counts_for_the_release(self) -> None:
+        # Should GitHub leave the branch of a release's run empty, the release still goes public.
+        unnamed = {**run("v0.1.0", 2), "head_branch": None}
+        api = FakeApi([release("v0.1.0", id=42)], runs=[run("v0.0.9", 1, "failure"), unnamed])
+        status, output = self.run_main(api)
+        self.assertEqual(status, 0, output)
+        self.assertEqual(api.calls[-1][0], "PATCH")
+
+    def test_a_failed_job_that_was_run_again_and_passed_lets_the_release_through(self) -> None:
+        api = FakeApi(
+            [release("v0.1.0", id=42)],
+            runs=[run("v0.1.0", 1, "failure"), run("v0.1.0", 2), run("v0.0.9", 3, "failure")],
+        )
+        status, output = self.run_main(api)
+        self.assertEqual(status, 0, output)
+        self.assertEqual(api.calls[-1][0], "PATCH")
+
     def test_replaced_prints_the_tags_to_mark(self) -> None:
         api = FakeApi([release("v0.1.0"), release("v0.2.0")])
         self.assertEqual(self.run_main(api, "replaced", "v0.2.0"), (0, "v0.1.0\n"))
@@ -219,13 +292,13 @@ class MainTest(unittest.TestCase):
         status, output = self.run_main(api, "promote", "--dry-run", shell=shell)
         self.assertEqual((status, output), (0, "Would promote v0.1.0 to the public channel.\n"))
         self.assertEqual(len(shell.commands), 1)
-        self.assertEqual([call[0] for call in api.calls], ["GET", "GET"])
+        self.assertEqual([call[0] for call in api.calls], ["GET", "GET", "GET"])
 
     def test_every_page_of_releases_is_read(self) -> None:
         old = [release(f"v0.0.{n}", prerelease=False) for n in range(150)]
         api = FakeApi([*old, release("v0.1.0", id=7)])
         self.assertEqual(self.run_main(api)[0], 0)
-        self.assertEqual([call[0] for call in api.calls], ["GET", "GET", "GET", "PATCH"])
+        self.assertEqual([call[0] for call in api.calls], ["GET", "GET", "GET", "GET", "PATCH"])
 
     def test_nothing_to_promote_is_said_plainly(self) -> None:
         api = FakeApi([release("v0.1.0", days_ago=1)])

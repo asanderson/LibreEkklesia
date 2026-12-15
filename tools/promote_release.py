@@ -3,7 +3,8 @@
 - promote: the Promote workflow runs this daily. The pilot follows the newest release that
   carries a signed release.json; a new release is a GitHub pre-release. Once that newest release
   has carried its signed files for 3 days and nobody has pulled it, this checks the signature on
-  its release.json with cosign, and that its commit is on main, and makes it a full release and
+  its release.json with cosign, that its commit is on main, and that the Release workflow's run
+  for it finished well, its test install included. Then it makes the release a full release and
   the latest one: the public channel.
 - replaced TAG: prints the tags of the older pre-releases that the release of TAG replaces on
   the pilot. The Release workflow marks each with a superseded.json file once TAG's own files
@@ -13,7 +14,7 @@ Only the pilot's newest release goes public (owner, 10 December 2026), and a pub
 never replaced by an older version.
 
 Needs GITHUB_REPOSITORY and a token in GH_TOKEN; promote also needs cosign, and a token that may
-edit releases (contents: write).
+edit releases (contents: write) and read workflow runs (actions: read).
 """
 
 import argparse
@@ -33,6 +34,7 @@ import release_images
 PILOT_PERIOD = datetime.timedelta(days=3)
 MANIFEST, BUNDLE = "release.json", "release.json.sigstore.json"
 SUPERSEDED = "superseded.json"
+RELEASE_WORKFLOW = "release.yml"
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 PAGE_SIZE = 100
 
@@ -134,6 +136,37 @@ def on_main(api: Api, repository: str, commit: str) -> bool:
     return isinstance(answer, Mapping) and answer.get("status") in ("ahead", "identical")
 
 
+def release_run_problem(api: Api, repository: str, tag: str, commit: str) -> str | None:
+    """What is wrong with the Release workflow's newest run for this release, or None when it
+    finished well: every job of it, the test install included. A re-run of a failed job counts,
+    as it is the same run."""
+    answer = api(
+        "GET",
+        f"/repos/{repository}/actions/workflows/{RELEASE_WORKFLOW}/runs"
+        f"?event=release&head_sha={commit}&per_page={PAGE_SIZE}",
+        None,
+    )
+    found = answer.get("workflow_runs") if isinstance(answer, Mapping) else None
+    runs = [run for run in (found if isinstance(found, list) else []) if isinstance(run, Mapping)]
+    # A run started by a release should name the release's tag as its branch. GitHub's
+    # documentation does not say so, and no release has run yet to show it. So a run that names
+    # no branch at all counts for this release too, while a run that names another tag is
+    # another release's and never counts. If GitHub names something else altogether, nothing is
+    # promoted, and the message below shows what the runs were called.
+    ours = [run for run in runs if run.get("head_branch") == tag] or [
+        run for run in runs if not run.get("head_branch")
+    ]
+    if not ours:
+        named = ", ".join(sorted({str(run.get("head_branch")) for run in runs}))
+        return "no run was found" + (f" (runs of its commit name {named})" if named else "")
+    newest = max(ours, key=lambda run: int(run.get("run_number") or 0))
+    if newest.get("status") != "completed":
+        return f"run {newest.get('run_number')} is {newest.get('status')}"
+    if newest.get("conclusion") != "success":
+        return f"run {newest.get('run_number')} ended in {newest.get('conclusion')}"
+    return None
+
+
 def github_api(api_url: str, token: str) -> Api:
     def call(method: str, path: str, body: Mapping[str, object] | None) -> Any:
         request = urllib.request.Request(
@@ -209,6 +242,14 @@ def promote(
         # The Release workflow checks this too, but from inside the tagged commit's own files.
         if not on_main(api, repository, manifest["commit"]):
             raise release_images.ReleaseError(f"its commit {manifest['commit']} is not on main.")
+        # The signed files are attached before the workflow's last job installs the release.
+        problem = release_run_problem(api, repository, str(tag), manifest["commit"])
+        if problem:
+            raise release_images.ReleaseError(
+                "the Release workflow's run for it has not finished well, its test install "
+                f"included: {problem}. Re-run what failed, or pull the release "
+                "(docs/releasing.md)."
+            )
     except release_images.ReleaseError as error:
         print(f"error: {tag} stays on the pilot channel: {error}", file=sys.stderr)
         return 1
