@@ -10,6 +10,7 @@ Commands in this guide are run on the server. The blocks marked "checked" are ru
 
 | Where | What |
 |---|---|
+| `/opt/libreekklesia` | The install's folder. Its files are root's alone to read and to change, so commands that read them start with `sudo`. |
 | `/opt/libreekklesia/compose.yaml` | The release's description of the three containers. Do not edit it: the next install replaces it. |
 | `/opt/libreekklesia/.env` | The site's address, its secret key and the two container images, named by digest. Readable by root only. Keep it secret. |
 | `/opt/libreekklesia/release.json` and `release.json.sigstore.json` | The installed release and its signature. |
@@ -124,7 +125,7 @@ Point the new host name to the server, then run the installer again with the new
 sudo python3 -I /opt/libreekklesia/install.py --yes --version 0.1.0 --host new.example.org
 ```
 
-Give the version that is installed, so that nothing else changes; `release.json` in `/opt/libreekklesia` names it. The same command with another option in place of `--host` changes that setting.
+Give the version that is installed, so that nothing else changes; `sudo grep '"version"' /opt/libreekklesia/release.json` shows it. The same command with another option in place of `--host` changes that setting.
 
 ## Certificates
 
@@ -149,7 +150,7 @@ The web server gets a certificate for the site's address from a public certifica
 | "Another task worker holds …" in the worker's log | Two workers were started. Run `sudo docker compose up --detach --no-build --pull never --remove-orphans` to return to one of each container. |
 | The disk is full | `df -h`. Earlier releases' images take space: `sudo docker image prune --all` removes every image that no container uses, after asking. |
 
-When you ask for help or report a bug, include the version from `/opt/libreekklesia/release.json` and the output of the checked commands under [Everyday commands](#everyday-commands). Leave out `.env`.
+When you ask for help or report a bug, include the version from `/opt/libreekklesia/release.json` (read it with `sudo`) and the output of the checked commands under [Everyday commands](#everyday-commands). Leave out `.env`.
 
 ## What the web admin will take over
 

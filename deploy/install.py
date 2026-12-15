@@ -141,12 +141,17 @@ ROOT_HOME = "/root"
 # these files. Three things could say otherwise, and the installer leaves none of them a say.
 # The umask it was started with: it sets its own. Permissions that a folder hands down to what
 # is made in it (a default ACL), which outrank the umask: it takes them off its own folder.
-# And the moment between making a file and setting its permissions: it makes each file with its
-# permissions, under another name, and then moves it into place.
+# And the moment between making a file and setting its permissions: every file is made for
+# root alone, under another name, and moved into place once it is whole.
+#
+# Nobody but root needs to read what is in the install folder either, so its files stay root's
+# alone; the folder itself can be entered, since the guides' commands start there. The one
+# file that every user must be able to read is apt's: apt reads its settings as whoever runs it.
 UMASK = 0o022
 FOLDER_MODE = 0o755
-FILE_MODE = 0o644
-SECRET_MODE = 0o600
+ROOT_ONLY = 0o600
+ROOT_ONLY_PROGRAM = 0o700
+FOR_ALL_TO_READ = 0o644
 DEFAULT_ACL = "system.posix_acl_default"
 # Ubuntu's own search path for commands run with sudo.
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
@@ -207,21 +212,23 @@ def make_folder(folder: pathlib.Path) -> None:
         os.removexattr(folder, DEFAULT_ACL)
 
 
-def new_file(path: pathlib.Path, mode: int) -> int:
-    """Make path as a new, empty file with exactly these permissions from its first moment,
-    and return it open for writing. Whatever was there before is removed first."""
+def new_file(path: pathlib.Path) -> int:
+    """Make path as a new, empty file that is root's alone to read and write from its first
+    moment, and return it open for writing. Whatever was there before is removed first."""
     path.unlink(missing_ok=True)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-    os.fchmod(descriptor, mode)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, ROOT_ONLY)
+    os.fchmod(descriptor, ROOT_ONLY)
     return descriptor
 
 
-def put(data: bytes, target: pathlib.Path, mode: int = FILE_MODE) -> None:
-    """Write data as target: made under another name with its permissions, then moved into
-    place, so that target is never there half written or open to others."""
+def put(data: bytes, target: pathlib.Path, mode: int = ROOT_ONLY) -> None:
+    """Write data as target: made under another name for root alone, given its permissions once
+    it is whole, then moved into place. So target is never there half written, and nobody else
+    can open it before its permissions are set."""
     partial = target.with_name(f"{target.name}.partial")
-    with open(new_file(partial, mode), "wb") as file:
+    with open(new_file(partial), "wb") as file:
         file.write(data)
+    partial.chmod(mode)
     partial.replace(target)
 
 
@@ -329,7 +336,7 @@ class Host:
         try:
             with (
                 urllib.request.urlopen(request, timeout=60) as response,  # noqa: S310
-                open(new_file(destination, SECRET_MODE), "wb") as file,
+                open(new_file(destination), "wb") as file,
             ):
                 # read1 returns what has arrived, so a slow sender cannot stretch the time
                 # limit by the length of one large read.
@@ -640,7 +647,7 @@ def prepare_server(host: Host, plan: Plan) -> None:
         raise InstallError("Docker is installed but not running: start it, then run this again.")
     path = host.path(APT_CONF)
     path.parent.mkdir(parents=True, exist_ok=True)
-    put(apt_conf(plan).encode(), path)
+    put(apt_conf(plan).encode(), path, FOR_ALL_TO_READ)
 
 
 def install_cosign(host: Host) -> pathlib.Path:
@@ -657,7 +664,7 @@ def install_cosign(host: Host) -> pathlib.Path:
             f"cosign {COSIGN_VERSION} from {COSIGN_URL} has the hash {found}, not the pinned "
             f"sha256:{COSIGN_SHA256}. LibreEkklesia was not installed or changed."
         )
-    partial.chmod(0o755)
+    partial.chmod(ROOT_ONLY_PROGRAM)
     partial.replace(target)
     return target
 
@@ -862,7 +869,7 @@ def write_env(host: Host, plan: Plan, manifest: Mapping[str, Any]) -> None:
         settings[f"LIBREEKKLESIA_{name.upper()}_IMAGE"] = manifest["images"][name]
     text = "# Written by the LibreEkklesia installer. Keep it secret: it holds the site's key.\n"
     text += "".join(f"{key}={value}\n" for key, value in settings.items())
-    put(text.encode(), path, SECRET_MODE)
+    put(text.encode(), path)
 
 
 def compose(host: Host, *arguments: str) -> list[str]:

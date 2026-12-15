@@ -724,15 +724,17 @@ class StartTest(InstallTestCase):
         self.assertEqual(
             self.written(host),
             {
+                # The folder can be entered, as the guides' commands begin there. What is in
+                # it is root's alone, and apt's settings are for every user's apt to read.
                 "opt/libreekklesia": "drwxr-xr-x",
                 "opt/libreekklesia/bin": "drwxr-xr-x",
-                "opt/libreekklesia/bin/cosign": "-rwxr-xr-x",
+                "opt/libreekklesia/bin/cosign": "-rwx------",
                 "opt/libreekklesia/.env": "-rw-------",
-                "opt/libreekklesia/compose.yaml": "-rw-r--r--",
-                "opt/libreekklesia/install.py": "-rw-r--r--",
-                "opt/libreekklesia/uninstall.py": "-rw-r--r--",
-                "opt/libreekklesia/release.json": "-rw-r--r--",
-                "opt/libreekklesia/release.json.sigstore.json": "-rw-r--r--",
+                "opt/libreekklesia/compose.yaml": "-rw-------",
+                "opt/libreekklesia/install.py": "-rw-------",
+                "opt/libreekklesia/uninstall.py": "-rw-------",
+                "opt/libreekklesia/release.json": "-rw-------",
+                "opt/libreekklesia/release.json.sigstore.json": "-rw-------",
                 "etc/apt/apt.conf.d/52libreekklesia": "-rw-r--r--",
             },
         )
@@ -813,11 +815,12 @@ class RealHostTest(unittest.TestCase):
         target.chmod(0o666)
         install.put(b"the new one", target)
         self.assertEqual(target.read_bytes(), b"the new one")
-        self.assertEqual(stat.filemode(target.stat().st_mode), "-rw-r--r--")
-        install.put(b"a secret", self.folder / ".env", install.SECRET_MODE)
-        self.assertEqual(stat.filemode((self.folder / ".env").stat().st_mode), "-rw-------")
+        self.assertEqual(stat.filemode(target.stat().st_mode), "-rw-------")
+        settings = self.folder / "52libreekklesia"
+        install.put(b"for every user's apt", settings, install.FOR_ALL_TO_READ)
+        self.assertEqual(stat.filemode(settings.stat().st_mode), "-rw-r--r--")
         self.assertEqual(
-            sorted(path.name for path in self.folder.iterdir()), [".env", "compose.yaml"]
+            sorted(path.name for path in self.folder.iterdir()), ["52libreekklesia", "compose.yaml"]
         )
 
     def test_a_new_folder_is_roots_alone_and_hands_nothing_down(self) -> None:
