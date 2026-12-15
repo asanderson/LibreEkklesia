@@ -1,20 +1,30 @@
 """Tests for deploy/install.py: python3 -m unittest discover -s deploy"""
 
+import contextlib
 import hashlib
+import http.server
 import importlib
+import io
 import json
+import os
 import pathlib
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
-from collections.abc import Mapping, Sequence
+import urllib.error
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 from unittest import mock
 
 import install
+import uninstall
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
+APT_GET = "apt-get --option DPkg::Lock::Timeout=300"
 COSIGN = b"the cosign binary"
 UBUNTU = 'PRETTY_NAME="Ubuntu 24.04.3 LTS"\nID=ubuntu\nVERSION_ID="24.04"\n'
 KIT = {
@@ -74,12 +84,17 @@ class FakeHost(install.Host):
         self.answers = list(answers)
         self.tty = True
         self.failing = tuple(failing)  # run() fails for a command line that holds one of these
+        self.failing_once: list[str] = []  # the same, but only the first time
         self.missing = tuple(missing)  # succeeds() is false for a command line with one of these
         self.commands: list[list[str]] = []
         self.environments: list[Mapping[str, str] | None] = []
+        self.probes: list[list[str]] = []
+        self.limits: dict[str, int] = {}
+        self.slept: list[float] = []
         self.asked: list[str] = []
         self.said: list[str] = []
         self.root_user = True
+        self.private_folder = True
         self.cpu = "x86_64"
         os_release = self.path(install.OS_RELEASE)
         os_release.parent.mkdir(parents=True, exist_ok=True)
@@ -87,6 +102,9 @@ class FakeHost(install.Host):
 
     def is_root(self) -> bool:
         return self.root_user
+
+    def private(self, folder: pathlib.Path) -> bool:
+        return self.private_folder
 
     def machine(self) -> str:
         return self.cpu
@@ -104,7 +122,7 @@ class FakeHost(install.Host):
         self.said.append(text)
 
     def sleep(self, seconds: float) -> None:
-        pass
+        self.slept.append(seconds)
 
     def run(
         self,
@@ -115,13 +133,22 @@ class FakeHost(install.Host):
     ) -> None:
         self.commands.append(list(command))
         self.environments.append(env)
-        if any(part in " ".join(command) for part in self.failing):
+        line = " ".join(command)
+        if any(part in line for part in self.failing):
             raise subprocess.CalledProcessError(1, list(command))
+        for part in self.failing_once:
+            if part in line:
+                self.failing_once.remove(part)
+                raise subprocess.CalledProcessError(1, list(command))
 
     def succeeds(self, command: Sequence[str]) -> bool:
+        self.probes.append(list(command))
         return not any(part in " ".join(command) for part in self.missing)
 
-    def download(self, url: str, destination: pathlib.Path) -> str:
+    def download(
+        self, url: str, destination: pathlib.Path, *, limit: int = install.SMALL_FILE
+    ) -> str:
+        self.limits[url] = limit
         if url not in self.pages:
             raise install.NotFound(f"{url} was not found.")
         destination.write_bytes(self.pages[url])
@@ -171,7 +198,7 @@ class ServerTest(InstallTestCase):
     def test_it_must_run_as_root(self) -> None:
         host = self.host()
         host.root_user = False
-        self.refused(host, "sudo python3 install.py")
+        self.refused(host, "sudo python3 -I install.py")
 
     def test_only_ubuntu_24_04_on_x86_64_is_supported(self) -> None:
         other = self.host()
@@ -182,6 +209,18 @@ class ServerTest(InstallTestCase):
         arm = self.host()
         arm.cpu = "aarch64"
         self.refused(arm, "Ubuntu 24.04 LTS on x86-64 only")
+
+    def test_an_install_folder_that_others_can_change_is_refused(self) -> None:
+        host = self.host()
+        host.folder.mkdir(parents=True)
+        (host.folder / ".env").write_text("LIBREEKKLESIA_HOST=someone-elses.example.org\n")
+        host.private_folder = False
+        self.refused(host, "must be a folder that belongs to root and that only root can write")
+
+    def test_a_server_without_the_folder_needs_no_such_check(self) -> None:
+        host = self.host()
+        host.private_folder = False
+        self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 0, host.output)
 
 
 class QuestionsTest(InstallTestCase):
@@ -222,7 +261,7 @@ class QuestionsTest(InstallTestCase):
         host = self.host(pages=pages, answers=["Church.Example.org", "pilot", "n", "y"])
         self.assertEqual(self.install(host), 0, host.output)
         self.assertEqual(self.env(host)["LIBREEKKLESIA_HOST"], "church.example.org")
-        self.assertNotIn("Automatic-Reboot", host.path(install.APT_CONF).read_text())
+        self.assertIn('Automatic-Reboot "false";', host.path(install.APT_CONF).read_text())
         self.assertIn("https://church.example.org/app/", host.output)
 
     def test_what_the_options_settle_is_not_asked_again(self) -> None:
@@ -232,7 +271,10 @@ class QuestionsTest(InstallTestCase):
         )
         self.assertEqual(code, 0, host.output)
         self.assertEqual(len(host.asked), 1)
-        self.assertNotIn("Automatic-Reboot", host.path(install.APT_CONF).read_text())
+        settings = host.path(install.APT_CONF).read_text()
+        # Said outright, so that it also wins over a "true" in a file that apt reads earlier.
+        self.assertIn('Unattended-Upgrade::Automatic-Reboot "false";', settings)
+        self.assertNotIn("Automatic-Reboot-Time", settings)
 
     def test_declining_changes_nothing(self) -> None:
         host = self.host(answers=["", "", "n"])
@@ -294,6 +336,16 @@ class ReleaseTest(InstallTestCase):
         self.assertEqual(self.install(host, "--yes", "--channel", "pilot"), 0, host.output)
         self.assertIn("LibreEkklesia 0.10.0 is running", host.output)
 
+    def test_a_release_list_without_end_is_not_followed_for_ever(self) -> None:
+        listing = json.dumps([{"tag_name": "v0.1.0", "assets": SIGNED}]).encode()
+        pages = {f"{API}/releases?per_page=1&page={page}": listing for page in (1, 2, 3)}
+        host = self.host(pages={**release(), **pages})
+        with mock.patch.multiple(install, PAGE_SIZE=1, MAX_PAGES=2):
+            self.assertEqual(self.install(host, "--yes", "--channel", "pilot"), 1)
+        self.assertIn("longer than 2 pages", host.output)
+        self.assertNotIn(f"{API}/releases?per_page=1&page=3", host.limits)
+        self.assertEqual(host.commands, [])
+
     def test_a_given_version_needs_no_call_to_githubs_api(self) -> None:
         host = self.host()  # Its pages hold the release's own files only.
         self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 0, host.output)
@@ -307,12 +359,14 @@ class ReleaseTest(InstallTestCase):
 
 class ChecksTest(InstallTestCase):
     def nothing_installed(self, host: FakeHost, message: str) -> None:
+        """A first install that fails a check leaves the server as it found it."""
         self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
         self.assertIn(message, host.output)
         self.assertEqual(host.lines("docker"), [])
-        self.assertFalse((host.folder / ".env").exists())
-        self.assertFalse((host.folder / "compose.yaml").exists())
-        self.assertFalse((host.folder / "release.json").exists())
+        self.assertEqual(host.lines("apt-get"), [])
+        self.assertEqual(host.lines("systemctl"), [])
+        self.assertFalse(host.path(install.APT_CONF).exists())
+        self.assertFalse(host.folder.exists())
 
     def test_the_signature_on_release_json_must_verify(self) -> None:
         self.nothing_installed(
@@ -356,23 +410,61 @@ class ChecksTest(InstallTestCase):
             self.host(pages=release(schema=2)), "needs a newer installer than this one"
         )
 
+    def test_only_a_signed_release_json_can_ask_for_a_newer_installer(self) -> None:
+        host = self.host(pages=release(schema=2), failing=["verify-blob"])
+        self.nothing_installed(host, "cosign could not confirm")
+        self.assertNotIn("newer installer", host.output)
+
     def test_cosign_must_match_its_pinned_hash(self) -> None:
         host = self.host(pages={**release(), install.COSIGN_URL: b"another binary"})
         self.nothing_installed(host, "not the pinned sha256:")
-        self.assertEqual(list((host.folder / "bin").iterdir()), [])
+        self.assertEqual(host.commands, [])
 
-    def test_every_check_passes_before_an_image_is_pulled(self) -> None:
-        host = self.host()
+    def test_every_check_passes_before_the_server_changes(self) -> None:
+        host = self.host(missing=["docker compose version"])
         self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 0, host.output)
         lines = [" ".join(command) for command in host.commands]
         checks = [index for index, line in enumerate(lines) if "/bin/cosign verify" in line]
-        pulls = [index for index, line in enumerate(lines) if line.startswith("docker pull")]
+        changes = [
+            index
+            for index, line in enumerate(lines)
+            if line.startswith(("apt-get", "docker pull", "docker compose"))
+        ]
         self.assertEqual(len(checks), 3)
-        self.assertEqual(len(pulls), 2)
-        self.assertLess(max(checks), min(pulls))
+        self.assertEqual(lines[: len(checks)], [lines[index] for index in checks])
+        self.assertLess(max(checks), min(changes))
+        self.assertEqual(len([line for line in lines if line.startswith("docker pull")]), 2)
         for index in checks:
             self.assertIn(COMMIT, lines[index])
             self.assertIn("refs/tags/v0.1.0", lines[index])
+
+    def test_a_failed_check_leaves_a_running_install_as_it_was(self) -> None:
+        self.install(self.host(), "--yes", "--version", "0.1.0", "--reboot-time", "04:30")
+        before = {
+            path: path.read_bytes()
+            for path in (
+                *sorted(self.host().folder.glob("*.*")),
+                self.host().folder / ".env",
+                self.host().path(install.APT_CONF),
+            )
+        }
+        host = self.host(pages=release("0.2.0"), failing=["verify-blob"])
+        code = self.install(host, "--yes", "--version", "0.2.0", "--no-auto-reboot")
+        self.assertEqual(code, 1)
+        self.assertIn("LibreEkklesia was not installed or changed.", host.output)
+        self.assertEqual(len(host.commands), 1)  # the one check that failed
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertEqual(
+            sorted(entry.name for entry in host.folder.iterdir()),
+            sorted(["bin", ".env", "release.json", "release.json.sigstore.json", *KIT]),
+        )
+
+    def test_no_download_may_be_larger_than_its_kind_allows(self) -> None:
+        host = self.host()
+        self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 0, host.output)
+        self.assertEqual(host.limits.pop(install.COSIGN_URL), install.COSIGN_FILE)
+        self.assertEqual(len(host.limits), 5)
+        self.assertEqual(set(host.limits.values()), {install.SMALL_FILE})
 
     def test_signatures_are_checked_with_the_release_tools_options(self) -> None:
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tools"))
@@ -392,20 +484,37 @@ class StartTest(InstallTestCase):
         self.assertEqual(
             host.lines("apt-get"),
             [
-                "apt-get update",
-                "apt-get install --yes --no-install-recommends unattended-upgrades docker.io "
+                f"{APT_GET} update",
+                f"{APT_GET} install --yes --no-install-recommends unattended-upgrades docker.io "
                 "docker-compose-v2",
             ],
         )
-        self.assertEqual(host.environments[0], {"DEBIAN_FRONTEND": "noninteractive"})
+        for command, environment in zip(host.commands, host.environments, strict=True):
+            if command[0] == "apt-get":
+                self.assertEqual(environment, {"DEBIAN_FRONTEND": "noninteractive"})
 
     def test_a_docker_that_is_there_already_is_kept(self) -> None:
         host = self.host()
         self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 0, host.output)
         self.assertEqual(
-            host.lines("apt-get", "install"),
-            ["apt-get install --yes --no-install-recommends unattended-upgrades"],
+            host.lines("apt-get")[1:],
+            [f"{APT_GET} install --yes --no-install-recommends unattended-upgrades"],
         )
+
+    def test_a_server_that_is_updating_itself_is_waited_for(self) -> None:
+        host = self.host()
+        host.failing_once = [f"{APT_GET} update"]
+        self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 0, host.output)
+        self.assertEqual(host.lines("apt-get")[:2], [f"{APT_GET} update"] * 2)
+        self.assertEqual(host.slept, [install.APT_UPDATE_PAUSE])
+        self.assertIn("Trying again in 20 seconds", host.output)
+
+    def test_package_lists_that_never_update_stop_the_install(self) -> None:
+        host = self.host(failing=[f"{APT_GET} update"])
+        self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
+        self.assertEqual(len(host.lines("apt-get")), install.APT_UPDATE_TRIES)
+        self.assertIn(f"error: this command failed: {APT_GET} update", host.output)
+        self.assertEqual(host.lines("docker"), [])
 
     def test_a_docker_that_does_not_run_stops_the_install(self) -> None:
         host = self.host(missing=["systemctl enable", "docker info"])
@@ -433,8 +542,9 @@ class StartTest(InstallTestCase):
         self.assertEqual(
             host.lines("docker", "compose"),
             [
-                f"docker compose --project-directory {host.folder} up --detach --no-build "
-                "--pull never --remove-orphans --wait --wait-timeout 300"
+                f"docker compose --project-directory {host.folder} "
+                f"--file {host.folder}/compose.yaml --env-file {host.folder}/.env "
+                "up --detach --no-build --pull never --remove-orphans --wait --wait-timeout 300"
             ],
         )
         self.assertEqual([entry.name for entry in host.folder.iterdir() if entry.is_dir()], ["bin"])
@@ -458,6 +568,17 @@ class StartTest(InstallTestCase):
         self.assertTrue(compose[0].endswith(" stop worker"), compose)
         self.assertIn(" up --detach ", compose[1])
 
+    def test_an_earlier_install_without_its_settings_still_gets_its_worker_stopped(self) -> None:
+        self.install(self.host(), "--yes", "--version", "0.1.0")
+        (self.host().folder / ".env").unlink()
+        host = self.host(pages=release("0.2.0"))
+        self.assertEqual(self.install(host, "--yes", "--version", "0.2.0"), 0, host.output)
+        self.assertIn(
+            ["docker", "compose", "--project-name", "libreekklesia", "stop", "worker"], host.probes
+        )
+        self.assertEqual(len(host.lines("docker", "compose")), 1)
+        self.assertGreaterEqual(len(self.env(host)["DJANGO_SECRET_KEY"]), 50)
+
     def test_a_later_run_keeps_the_restart_choice_unless_told_otherwise(self) -> None:
         self.install(self.host(), "--yes", "--version", "0.1.0", "--reboot-time", "04:30")
         again = self.host()
@@ -466,7 +587,8 @@ class StartTest(InstallTestCase):
         off = self.host()
         self.install(off, "--yes", "--version", "0.1.0", "--no-auto-reboot")
         self.install(self.host(), "--yes", "--version", "0.1.0")
-        self.assertNotIn("Automatic-Reboot", off.path(install.APT_CONF).read_text())
+        self.assertIn('Automatic-Reboot "false";', off.path(install.APT_CONF).read_text())
+        self.assertNotIn("Automatic-Reboot-Time", off.path(install.APT_CONF).read_text())
         on = self.host()
         self.install(on, "--yes", "--version", "0.1.0", "--auto-reboot")
         self.assertIn('Automatic-Reboot "true";', on.path(install.APT_CONF).read_text())
@@ -477,6 +599,17 @@ class StartTest(InstallTestCase):
         self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
         self.assertIn("This server runs version 0.2.0", host.output)
         self.assertEqual(host.commands, [])
+
+    def test_an_older_release_is_refused_over_data_an_uninstall_kept(self) -> None:
+        self.install(self.host(pages=release("0.2.0")), "--yes", "--version", "0.2.0")
+        uninstall.remove_files(uninstall.Host(self.root), delete_data=False)
+        host = self.host()
+        self.assertFalse((host.folder / "compose.yaml").exists())
+        self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
+        self.assertIn("This server runs version 0.2.0", host.output)
+        self.assertEqual(host.commands, [])
+        again = self.host(pages=release("0.2.0"))
+        self.assertEqual(self.install(again, "--yes", "--version", "0.2.0"), 0, again.output)
 
     def test_the_same_release_can_be_installed_again(self) -> None:
         self.install(self.host(), "--yes", "--version", "0.1.0")
@@ -500,6 +633,195 @@ class StartTest(InstallTestCase):
         self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
         self.assertIn("does not answer for localhost on port 80", host.output)
         self.assertFalse((host.folder / "release.json").exists())
+
+
+class ErrorsTest(InstallTestCase):
+    def test_a_fault_of_the_system_is_said_plainly(self) -> None:
+        host = self.host()
+        with mock.patch.object(install, "install", side_effect=OSError(28, "No space left")):
+            self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
+        self.assertEqual(host.said, ["error: [Errno 28] No space left"])
+
+    def test_stopping_with_the_keyboard_is_not_an_error(self) -> None:
+        host = self.host()
+        with mock.patch.object(install, "install", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 130)
+        self.assertEqual(host.said, ["", "Stopped."])
+
+
+class Response(io.BytesIO):
+    """What urlopen returns, as far as the installer uses it."""
+
+    def __enter__(self) -> "Response":
+        return self
+
+
+class RealHostTest(unittest.TestCase):
+    """The methods the other tests replace, run for real against stand-ins on this machine."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = pathlib.Path(folder.name)
+        self.target = self.folder / "download"
+        self.host = install.Host()
+
+    def download(self, served: object, **options: int) -> str:
+        with mock.patch("urllib.request.urlopen", side_effect=[served]) as urlopen:
+            found = self.host.download("https://example.org/file", self.target, **options)
+        self.assertEqual(urlopen.call_args.kwargs, {"timeout": 60})
+        return found
+
+    def test_a_download_is_saved_and_hashed(self) -> None:
+        data = b"x" * (3 * 1024 * 1024 + 5)
+        self.assertEqual(self.download(Response(data)), sha(data))
+        self.assertEqual(self.target.read_bytes(), data)
+
+    def test_only_https_addresses_are_downloaded(self) -> None:
+        with self.assertRaisesRegex(install.InstallError, "not an https address"):
+            self.host.download("http://example.org/file", self.target)
+        with self.assertRaisesRegex(install.InstallError, "not an https address"):
+            self.host.download("file:///etc/passwd", self.target)
+        self.assertFalse(self.target.exists())
+
+    def test_a_download_larger_than_allowed_stops_and_leaves_no_file(self) -> None:
+        with self.assertRaisesRegex(install.InstallError, "larger than the 1048576 bytes"):
+            self.download(Response(b"x" * (1024 * 1024 + 1)), limit=1024 * 1024)
+        self.assertFalse(self.target.exists())
+        exactly = b"x" * 1024 * 1024
+        self.assertEqual(self.download(Response(exactly), limit=1024 * 1024), sha(exactly))
+
+    def test_a_download_that_takes_too_long_stops(self) -> None:
+        with (
+            mock.patch.object(install, "DOWNLOAD_SECONDS", -1),
+            self.assertRaisesRegex(install.InstallError, "took longer than"),
+        ):
+            self.download(Response(b"slow"))
+        self.assertFalse(self.target.exists())
+
+    def test_an_address_that_is_not_there_is_told_apart_from_other_faults(self) -> None:
+        def answer(code: int) -> urllib.error.HTTPError:
+            return urllib.error.HTTPError("https://example.org/file", code, "Reason", {}, None)  # type: ignore[arg-type]
+
+        with self.assertRaises(install.NotFound):
+            self.download(answer(404))
+        with self.assertRaisesRegex(install.InstallError, "answered 500 Reason") as raised:
+            self.download(answer(500))
+        self.assertNotIsInstance(raised.exception, install.NotFound)
+        with self.assertRaisesRegex(install.InstallError, "Could not download"):
+            self.download(urllib.error.URLError("no route to host"))
+        with self.assertRaisesRegex(install.InstallError, "Could not download"):
+            self.download(TimeoutError("timed out"))
+        self.assertFalse(self.target.exists())
+
+    @contextlib.contextmanager
+    def web_server(self, status: int, location: str | None) -> Iterator[None]:
+        """A web server on this machine that answers every request the same way, with the
+        installer's probe pointed at its port."""
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(status)
+                if location:
+                    self.send_header("Location", location.replace("HOST", self.headers["Host"]))
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with mock.patch.object(install, "HTTP_PORT", server.server_address[1]):
+                yield
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_the_port_80_probe_wants_a_redirect_to_https(self) -> None:
+        for status, location, expected in (
+            (308, "https://HOST/", True),
+            (301, "https://HOST/", True),
+            (302, "http://HOST/elsewhere", False),
+            (200, None, False),
+            (404, None, False),
+        ):
+            with self.subTest(status=status, location=location), self.web_server(status, location):
+                self.assertIs(self.host.redirects_to_https("church.example.org"), expected)
+
+    def test_the_port_80_probe_is_false_when_nothing_listens(self) -> None:
+        with mock.patch.object(install, "HTTP_PORT", 1):
+            self.assertFalse(self.host.redirects_to_https("church.example.org"))
+
+    def test_a_folder_is_private_when_it_is_roots_and_only_root_can_write_to_it(self) -> None:
+        def found(mode: int, owner: int) -> os.stat_result:
+            return os.stat_result((mode, 0, 0, 1, owner, 0, 0, 0, 0, 0))
+
+        for mode, owner, expected in (
+            (stat.S_IFDIR | 0o755, 0, True),
+            (stat.S_IFDIR | 0o700, 0, True),
+            (stat.S_IFDIR | 0o775, 0, False),
+            (stat.S_IFDIR | 0o757, 0, False),
+            (stat.S_IFDIR | 0o755, 1000, False),
+            (stat.S_IFREG | 0o644, 0, False),
+        ):
+            with (
+                self.subTest(mode=oct(mode), owner=owner),
+                mock.patch.object(pathlib.Path, "stat", return_value=found(mode, owner)),
+            ):
+                self.assertIs(self.host.private(self.folder), expected)
+        self.assertFalse(self.host.private(self.folder / "missing"))
+
+    def test_commands_do_not_see_settings_that_would_outrank_the_checked_ones(self) -> None:
+        stray = {
+            "COMPOSE_FILE": "/srv/other.yaml",
+            "LIBREEKKLESIA_WEB_IMAGE": "example.org/other",
+            "DJANGO_SECRET_KEY": "other",
+            "DOCKER_HOST": "tcp://example.org:2375",
+            "COSIGN_EXPERIMENTAL": "1",
+            "SIGSTORE_ROOT_FILE": "/srv/root.pem",
+            "TUF_ROOT": "/srv/tuf",
+            "HTTPS_PROXY": "http://proxy.example.org:3128",
+        }
+        with mock.patch.dict(os.environ, stray):
+            seen = install.environment({"DEBIAN_FRONTEND": "noninteractive"})
+            for name in stray:
+                unset = self.host.succeeds(["sh", "-c", f'test -z "${name}"'])
+                self.assertIs(unset, name != "HTTPS_PROXY", name)
+        self.assertEqual(seen["HTTPS_PROXY"], "http://proxy.example.org:3128")
+        self.assertEqual(seen["DEBIAN_FRONTEND"], "noninteractive")
+        self.assertEqual(seen["PATH"], os.environ["PATH"])
+        self.assertFalse(set(stray) - {"HTTPS_PROXY"} & set(seen))
+
+
+class SearchPathTest(unittest.TestCase):
+    """Each script, started as an operator would start it, beside a file named like a module."""
+
+    def started(self, script: str, *python: str) -> subprocess.CompletedProcess[str]:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        copy = pathlib.Path(folder.name) / script
+        shutil.copyfile(pathlib.Path(__file__).with_name(script), copy)
+        for module in ("argparse", "subprocess", "pathlib"):
+            copy.with_name(f"{module}.py").write_text('raise SystemExit("PLANTED CODE RAN")\n')
+        return subprocess.run(  # noqa: S603
+            [sys.executable, *python, str(copy), "--help"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env={"PATH": os.environ["PATH"]},
+        )
+
+    def test_a_file_beside_the_script_is_never_loaded_as_a_module(self) -> None:
+        for script in ("install.py", "uninstall.py"):
+            for python in ((), ("-I",)):
+                with self.subTest(script=script, python=python):
+                    result = self.started(script, *python)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"usage: {script}", result.stdout)
+                    self.assertNotIn("PLANTED", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

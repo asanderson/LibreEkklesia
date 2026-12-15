@@ -1,27 +1,38 @@
 """Install LibreEkklesia on a server, or move an install to a newer release.
 
-For Ubuntu 24.04 LTS on x86-64 (docs/stack-decisions.md, section 12). Run it as root:
+For Ubuntu 24.04 LTS on x86-64 (docs/stack-decisions.md, section 10). Run it as root:
 
-    sudo python3 install.py          # asks a few questions; Enter takes the answer in brackets
-    sudo python3 install.py --yes    # asks nothing: options, then defaults
+    sudo python3 -I install.py          # asks a few questions; Enter takes the answer in brackets
+    sudo python3 -I install.py --yes    # asks nothing: options, then defaults
 
-docs/installation.md is the guide. What the script does, in order:
+docs/installation.md is the guide, and says where a first copy of this file comes from. What the
+script does, in order:
 
 1. Settles what to install: the site's address, and the release (a version, or the newest one
    on the public or the pilot channel).
-2. Installs Docker and Docker Compose from Ubuntu's own packages, unless Docker Compose is there
-   already, and turns on the server's automatic security updates.
-3. Downloads cosign's release binary and checks it against the hash pinned below.
-4. Checks, with cosign, that this project's Release workflow signed the release's release.json
+2. Downloads cosign's release binary and checks it against the hash pinned below.
+3. Checks, with cosign, that this project's Release workflow signed the release's release.json
    for that release's tag and commit (docs/releasing.md). Downloads the release's compose.yaml
    and scripts and checks them against the hashes in release.json. Checks each image's
    signature.
+4. Installs Docker and Docker Compose from Ubuntu's own packages, unless Docker Compose is there
+   already, and turns on the server's automatic security updates.
 5. Pulls the images by digest, writes /opt/libreekklesia/.env, keeping an earlier install's
    secret key and site address, and starts the bundle.
 
-A running install is left alone until every check in step 4 has passed. The script uses the
-standard library only, so it runs on a fresh server.
+Nothing on the server changes until every check in step 3 has passed: after a failed check a
+first install leaves no trace, and a running install is as it was. The script uses the standard
+library only, so it runs on a fresh server.
 """
+
+import sys
+
+# Python puts the folder a script is in at the front of its module search path, so a file there
+# with a module's name, such as argparse.py, would run as root. The guides start this script
+# with "python3 -I", which leaves that folder out. Started without it, the script takes the
+# folder out itself, before it imports anything else.
+if __name__ == "__main__" and not sys.flags.safe_path:
+    del sys.path[0]
 
 import argparse
 import hashlib
@@ -33,8 +44,8 @@ import platform
 import re
 import secrets
 import shutil
+import stat
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.error
@@ -62,6 +73,11 @@ OS_RELEASE = "/etc/os-release"
 # Read after Ubuntu's own 20auto-upgrades and 50unattended-upgrades, so these settings win.
 APT_CONF = "/etc/apt/apt.conf.d/52libreekklesia"
 PACKAGES = ("docker.io", "docker-compose-v2")
+PROJECT = "libreekklesia"
+# A new server often runs its own first update when the installer starts, and holds apt's locks.
+APT_LOCK_SECONDS = 300
+APT_UPDATE_TRIES = 6
+APT_UPDATE_PAUSE = 20
 
 # cosign's release binary: the same version and hash as .github/actions/cosign/action.yml
 # (tools/check_pins.py keeps them equal). Update both from the release's cosign_checksums.txt.
@@ -72,6 +88,8 @@ COSIGN_URL = (
 )
 
 DEFAULT_SITE = "localhost"
+# Django wants a secret key of at least 50 characters; this many random bytes give more.
+SECRET_KEY_LENGTH = 50
 DEFAULT_CHANNEL = "public"
 DEFAULT_REBOOT_TIME = "03:00"
 CHANNELS = ("public", "pilot")
@@ -86,8 +104,28 @@ SITE = re.compile(
 )
 START_TIMEOUT = 300
 PAGE_SIZE = 100
+# The pilot channel reads GitHub's list of releases, 100 to a page.
+MAX_PAGES = 20
 HTTP_NOT_FOUND = 404
+HTTP_PORT = 80
 REDIRECTS = (301, 302, 307, 308)
+# No download may fill the server's disk or run without end: release.json, its signature, the
+# kit's files and GitHub's answers are small, and cosign's binary is the one large file.
+SMALL_FILE = 8 * 1024 * 1024
+COSIGN_FILE = 400 * 1024 * 1024
+DOWNLOAD_SECONDS = 900
+# Settings from root's own environment would outrank what the installer has checked: Compose
+# reads these names before .env, and Docker and cosign take addresses and trust settings from
+# them. Every command the installer runs gets the environment without them.
+UNSAFE_ENVIRONMENT = (
+    "COMPOSE_",
+    "COSIGN_",
+    "DJANGO_",
+    "DOCKER_",
+    "LIBREEKKLESIA_",
+    "SIGSTORE_",
+    "TUF_",
+)
 
 
 class InstallError(Exception):
@@ -102,6 +140,15 @@ class Declined(InstallError):
     """The operator said no. Not a fault, so it is reported without "error"."""
 
 
+def environment(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment for a command: this process's own, without the names in
+    UNSAFE_ENVIRONMENT, plus what the command needs."""
+    kept = {
+        name: value for name, value in os.environ.items() if not name.startswith(UNSAFE_ENVIRONMENT)
+    }
+    return {**kept, **(extra or {})}
+
+
 class Host:
     """The server and the network, as the installer uses them. Tests replace the methods."""
 
@@ -113,6 +160,18 @@ class Host:
 
     def is_root(self) -> bool:
         return os.geteuid() == 0
+
+    def private(self, folder: pathlib.Path) -> bool:
+        """Whether folder is a folder that belongs to root and that only root can write to."""
+        try:
+            found = folder.stat()
+        except OSError:
+            return False
+        return (
+            stat.S_ISDIR(found.st_mode)
+            and found.st_uid == 0
+            and not found.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        )
 
     def machine(self) -> str:
         return platform.machine()
@@ -141,21 +200,26 @@ class Host:
         subprocess.run(  # noqa: S603
             command,
             check=True,
-            env={**os.environ, **env} if env else None,
+            env=environment(env),
             stdout=subprocess.DEVNULL if quiet else None,
         )
 
     def succeeds(self, command: Sequence[str]) -> bool:
         try:
             result = subprocess.run(  # noqa: S603
-                command, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                command,
+                check=False,
+                env=environment(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
             )
         except FileNotFoundError:
             return False
         return result.returncode == 0
 
-    def download(self, url: str, destination: pathlib.Path) -> str:
-        """Save what url serves as destination; return its sha256 hash."""
+    def download(self, url: str, destination: pathlib.Path, *, limit: int = SMALL_FILE) -> str:
+        """Save what url serves as destination, if it is no larger than limit bytes; return its
+        sha256 hash."""
         if not url.startswith("https://"):
             raise InstallError(f"Refusing to download {url}: not an https address.")
         # Only https addresses get this far.
@@ -163,20 +227,37 @@ class Host:
             url, headers={"User-Agent": "libreekklesia-install"}
         )
         digest = hashlib.sha256()
+        size = 0
+        deadline = time.monotonic() + DOWNLOAD_SECONDS
+        complete = False
         try:
             with (
                 urllib.request.urlopen(request, timeout=60) as response,  # noqa: S310
                 destination.open("wb") as file,
             ):
                 while chunk := response.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > limit:
+                        raise InstallError(
+                            f"{url} is larger than the {limit} bytes it may be. "
+                            "LibreEkklesia was not installed or changed."
+                        )
+                    if time.monotonic() > deadline:
+                        raise InstallError(
+                            f"{url} took longer than {DOWNLOAD_SECONDS // 60} minutes to download."
+                        )
                     digest.update(chunk)
                     file.write(chunk)
+            complete = True
         except urllib.error.HTTPError as error:
             if error.code == HTTP_NOT_FOUND:
                 raise NotFound(f"{url} was not found.") from error
             raise InstallError(f"{url} answered {error.code} {error.reason}.") from error
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             raise InstallError(f"Could not download {url}: {error}.") from error
+        finally:
+            if not complete:
+                destination.unlink(missing_ok=True)
         return f"sha256:{digest.hexdigest()}"
 
     def fetch(self, url: str) -> bytes:
@@ -188,13 +269,13 @@ class Host:
 
     def redirects_to_https(self, site: str) -> bool:
         """Whether the web server on this machine sends plain HTTP for the site on to HTTPS."""
-        connection = http.client.HTTPConnection("127.0.0.1", 80, timeout=10)
+        connection = http.client.HTTPConnection("127.0.0.1", HTTP_PORT, timeout=10)
         try:
             connection.request("GET", "/", headers={"Host": site})
             response = connection.getresponse()
             location = response.getheader("Location") or ""
             return response.status in REDIRECTS and location.startswith("https://")
-        except OSError:
+        except (OSError, http.client.HTTPException):
             return False
         finally:
             connection.close()
@@ -288,7 +369,7 @@ def read_env(path: pathlib.Path) -> dict[str, str]:
 
 def check_server(host: Host) -> None:
     if not host.is_root():
-        raise InstallError("Run this as root: sudo python3 install.py")
+        raise InstallError("Run this as root: sudo python3 -I install.py")
     release = read_env(host.path(OS_RELEASE))
     found = (release.get("ID", "").strip('"'), release.get("VERSION_ID", "").strip('"'))
     if found != SUPPORTED_OS or host.machine() != SUPPORTED_MACHINE:
@@ -297,6 +378,16 @@ def check_server(host: Host) -> None:
             f"This installer supports Ubuntu 24.04 LTS on x86-64 only, not {name} on "
             f"{host.machine()}. docs/installation.md says what it would do, for installing by "
             "hand elsewhere."
+        )
+    # The installer trusts what it finds in its folder: an earlier install's settings, its
+    # record of the installed version and the copy of cosign. So nobody but root may be able to
+    # change them.
+    folder = host.path(INSTALL_DIR)
+    if (folder.exists() or folder.is_symlink()) and not host.private(folder):
+        raise InstallError(
+            f"{INSTALL_DIR} must be a folder that belongs to root and that only root can write "
+            f"to. To make it so: sudo chown root:root {INSTALL_DIR} && sudo chmod 755 "
+            f"{INSTALL_DIR}"
         )
 
 
@@ -403,6 +494,12 @@ def apt_conf(plan: Plan) -> str:
             'Unattended-Upgrade::Automatic-Reboot "true";',
             f'Unattended-Upgrade::Automatic-Reboot-Time "{plan.reboot_time}";',
         ]
+    else:
+        lines += [
+            "// The operator chose no automatic restarts. Said outright, so that the choice",
+            "// also wins over a setting in a file that apt reads earlier.",
+            'Unattended-Upgrade::Automatic-Reboot "false";',
+        ]
     return "\n".join(lines) + "\n"
 
 
@@ -414,8 +511,20 @@ def prepare_server(host: Host, plan: Plan) -> None:
     else:
         packages += PACKAGES
     apt = {"DEBIAN_FRONTEND": "noninteractive"}
-    host.run(["apt-get", "update"], env=apt)
-    host.run(["apt-get", "install", "--yes", "--no-install-recommends", *packages], env=apt)
+    apt_get = ["apt-get", "--option", f"DPkg::Lock::Timeout={APT_LOCK_SECONDS}"]
+    for attempt in range(1, APT_UPDATE_TRIES + 1):
+        try:
+            host.run([*apt_get, "update"], env=apt)
+            break
+        except subprocess.CalledProcessError:
+            if attempt == APT_UPDATE_TRIES:
+                raise
+            host.say(
+                "The package lists could not be updated; the server may be running its own "
+                f"update. Trying again in {APT_UPDATE_PAUSE} seconds."
+            )
+            host.sleep(APT_UPDATE_PAUSE)
+    host.run([*apt_get, "install", "--yes", "--no-install-recommends", *packages], env=apt)
     # Ubuntu's package starts Docker now and at every boot. A Docker from elsewhere may have no
     # such unit, and is fine as long as it answers.
     if not host.succeeds(["systemctl", "enable", "--now", "docker"]) and not host.succeeds(
@@ -434,12 +543,12 @@ def install_cosign(host: Host) -> pathlib.Path:
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name("cosign.partial")
-    found = host.download(COSIGN_URL, partial)
+    found = host.download(COSIGN_URL, partial, limit=COSIGN_FILE)
     if found != f"sha256:{COSIGN_SHA256}":
         partial.unlink()
         raise InstallError(
             f"cosign {COSIGN_VERSION} from {COSIGN_URL} has the hash {found}, not the pinned "
-            f"sha256:{COSIGN_SHA256}. Nothing was installed."
+            f"sha256:{COSIGN_SHA256}. LibreEkklesia was not installed or changed."
         )
     partial.chmod(0o755)
     partial.replace(target)
@@ -500,6 +609,11 @@ def find_release(host: Host, plan: Plan) -> str:
                 versions.append(tag.removeprefix("v"))
         if len(batch) < PAGE_SIZE:
             break
+        if page == MAX_PAGES:
+            raise InstallError(
+                f"GitHub's release list is longer than {MAX_PAGES} pages. Give the version to "
+                "install with --version."
+            )
         page += 1
     if not versions:
         raise InstallError("There is no release yet.")
@@ -525,6 +639,15 @@ def identity(tag: str, commit: str) -> list[str]:
     ]
 
 
+def signing_commit(manifest: Any, tag: str) -> str:
+    """The commit that an unchecked release.json names. It decides nothing by itself: it only
+    narrows which signature cosign accepts."""
+    commit = manifest.get("commit") if isinstance(manifest, dict) else None
+    if not isinstance(commit, str) or COMMIT.fullmatch(commit) is None:
+        raise InstallError(f"The release.json of {tag} doesn't have the expected shape.")
+    return commit
+
+
 def check_manifest(manifest: Any, tag: str) -> dict[str, Any]:
     """Check that release.json has the expected shape and is for this tag; return it."""
     problem = InstallError(f"The release.json of {tag} doesn't have the expected shape.")
@@ -532,7 +655,8 @@ def check_manifest(manifest: Any, tag: str) -> dict[str, Any]:
         raise problem
     if manifest.get("schema") != MANIFEST_SCHEMA:
         raise InstallError(
-            f"{tag} needs a newer installer than this one: download install.py from that release."
+            f"{tag} needs a newer installer than this one. docs/installation.md says how to get "
+            "the installer of a release."
         )
     version, commit = manifest.get("version"), manifest.get("commit")
     images, files = manifest.get("images"), manifest.get("files")
@@ -568,7 +692,7 @@ def cosign_check(host: Host, command: Sequence[str], what: str, tag: str) -> Non
     except (subprocess.CalledProcessError, OSError) as error:
         raise InstallError(
             f"cosign could not confirm that the Release workflow signed {what} for {tag}. "
-            "Nothing was installed."
+            "LibreEkklesia was not installed or changed."
         ) from error
 
 
@@ -576,7 +700,8 @@ def fetch_release(
     host: Host, cosign: pathlib.Path, tag: str, folder: pathlib.Path
 ) -> dict[str, Any]:
     """Download the release's files into folder and check every signature and hash; return
-    release.json. Raises before anything on the server has changed."""
+    release.json. Nothing but folder is written to, and nothing is believed before its signature
+    or its signed hash has been checked."""
     base = f"{SOURCE}/releases/download/{tag}"
     try:
         for name in (MANIFEST, BUNDLE):
@@ -590,8 +715,7 @@ def fetch_release(
         unchecked = json.loads((folder / MANIFEST).read_text())
     except ValueError as error:
         raise InstallError(f"The release.json of {tag} is not JSON.") from error
-    manifest = check_manifest(unchecked, tag)
-    options = identity(tag, manifest["commit"])
+    options = identity(tag, signing_commit(unchecked, tag))
     cosign_check(
         host,
         [
@@ -605,12 +729,14 @@ def fetch_release(
         MANIFEST,
         tag,
     )
+    # Signed, so its contents count from here on.
+    manifest = check_manifest(unchecked, tag)
     for name in KIT:
         found = host.download(f"{base}/{name}", folder / name)
         if found != manifest["files"][name]:
             raise InstallError(
                 f"{name} of {tag} has the hash {found}, not the {manifest['files'][name]} that "
-                "its signed release.json names. Nothing was installed."
+                "its signed release.json names. LibreEkklesia was not installed or changed."
             )
     for name in IMAGES:
         reference = manifest["images"][name]
@@ -624,7 +750,7 @@ def write_env(host: Host, plan: Plan, manifest: Mapping[str, Any]) -> None:
     settings = read_env(path)
     settings["LIBREEKKLESIA_HOST"] = plan.site
     if not settings.get("DJANGO_SECRET_KEY"):
-        settings["DJANGO_SECRET_KEY"] = secrets.token_urlsafe(50)
+        settings["DJANGO_SECRET_KEY"] = secrets.token_urlsafe(SECRET_KEY_LENGTH)
     for name in IMAGES:
         settings[f"LIBREEKKLESIA_{name.upper()}_IMAGE"] = manifest["images"][name]
     text = "# Written by the LibreEkklesia installer. Keep it secret: it holds the site's key.\n"
@@ -637,18 +763,41 @@ def write_env(host: Host, plan: Plan, manifest: Mapping[str, Any]) -> None:
 
 
 def compose(host: Host, *arguments: str) -> list[str]:
-    return ["docker", "compose", "--project-directory", str(host.path(INSTALL_DIR)), *arguments]
+    """A Docker Compose command for the install. The files are named outright, so that nothing
+    in the environment or the folder can make Compose read others."""
+    folder = host.path(INSTALL_DIR)
+    return [
+        "docker",
+        "compose",
+        "--project-directory",
+        str(folder),
+        "--file",
+        str(folder / "compose.yaml"),
+        "--env-file",
+        str(folder / ".env"),
+        *arguments,
+    ]
+
+
+def pull(host: Host, manifest: Mapping[str, Any]) -> None:
+    """Pull the checked images, each by its digest."""
+    for name in IMAGES:
+        host.run(["docker", "pull", manifest["images"][name]])
 
 
 def start(host: Host, plan: Plan, manifest: Mapping[str, Any], staged: pathlib.Path) -> None:
-    """Pull the checked images, put the release's files in place and start the bundle."""
+    """Put the release's files in place and start the bundle from images that are here."""
     folder = host.path(INSTALL_DIR)
-    for name in IMAGES:
-        host.run(["docker", "pull", manifest["images"][name]])
     if (folder / "compose.yaml").is_file():
-        # An earlier version is running. Its task worker stops before the new web container
+        # An earlier version may be running. Its task worker stops before the new web container
         # changes the database (docs/plan.md, P0-14).
-        host.run(compose(host, "stop", "worker"))
+        if (folder / ".env").is_file():
+            host.run(compose(host, "stop", "worker"))
+        else:
+            # Without its settings Compose cannot read the earlier file, so the worker is
+            # stopped by the project's name. If that fails, starting the new version replaces
+            # the worker anyway.
+            host.succeeds(["docker", "compose", "--project-name", PROJECT, "stop", "worker"])
     for name in KIT:
         shutil.copyfile(staged / name, folder / name)
     write_env(host, plan, manifest)
@@ -698,15 +847,28 @@ def install(host: Host, options: Options) -> None:
             f"This server runs version {earlier}. Only the same or a newer version can be "
             f"installed over it, and {tag} is older. Nothing was changed."
         )
-    host.say("Preparing the server: Docker and automatic security updates.")
-    prepare_server(host, plan)
-    host.path(INSTALL_DIR).mkdir(mode=0o755, parents=True, exist_ok=True)
-    cosign = install_cosign(host)
-    host.say(f"Checking the signatures of {tag}.")
-    with tempfile.TemporaryDirectory(dir=host.path(INSTALL_DIR)) as staging:
-        manifest = fetch_release(host, cosign, tag, pathlib.Path(staging))
-        host.say(f"Starting LibreEkklesia {version}.")
-        start(host, plan, manifest, pathlib.Path(staging))
+    folder = host.path(INSTALL_DIR)
+    fresh = not folder.exists()
+    folder.mkdir(mode=0o755, parents=True, exist_ok=True)
+    checked = False
+    try:
+        with tempfile.TemporaryDirectory(dir=folder) as staging:
+            staged = pathlib.Path(staging)
+            host.say(f"Checking the signatures of {tag}.")
+            cosign = install_cosign(host)
+            manifest = fetch_release(host, cosign, tag, staged)
+            # Every check has passed. Only now does the server change.
+            checked = True
+            host.say("Preparing the server: Docker and automatic security updates.")
+            prepare_server(host, plan)
+            host.say(f"Starting LibreEkklesia {version}.")
+            pull(host, manifest)
+            start(host, plan, manifest, staged)
+    except BaseException:
+        if fresh and not checked:
+            # A first install that failed a check leaves the server as it found it.
+            shutil.rmtree(folder, ignore_errors=True)
+        raise
     host.say()
     host.say(f"LibreEkklesia {version} is running: https://{plan.site}/app/")
     if plan.site == DEFAULT_SITE:
@@ -715,7 +877,7 @@ def install(host: Host, options: Options) -> None:
     else:
         host.say("The first visit can take a minute while the certificate is issued.")
     host.say(f"Everything is in {INSTALL_DIR}. docs/administration.md is the guide from here.")
-    host.say(f"To remove it: sudo python3 {INSTALL_DIR}/uninstall.py")
+    host.say(f"To remove it: sudo python3 -I {INSTALL_DIR}/uninstall.py")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -794,6 +956,10 @@ def main(argv: Sequence[str] | None = None, host: Host | None = None) -> int:
         host.say()
         host.say("Stopped.")
         return 130
+    except (OSError, http.client.HTTPException) as error:
+        # A full disk, a file that cannot be written, a broken connection: said plainly.
+        host.say(f"error: {error}")
+        return 1
     return 0
 
 

@@ -53,6 +53,10 @@ select = ["E", "W", "F", "I", "B", "UP", "DJ", "S", "PL", "RUF"]
 # running bundle step by step.
 "../tools/**" = ["S310", "S603", "S607", "PLR2004"]
 "../deploy/smoke_test.py" = ["S108", "S603", "S607", "PLR0913", "PLR0915", "PLR2004"]
+# The two server scripts take their own folder off the module search path before they import
+# anything but sys (see the comment at their top), so their imports cannot all come first.
+"../deploy/install.py" = ["E402"]
+"../deploy/uninstall.py" = ["E402"]
 
 [tool.mypy]
 strict = true
