@@ -98,12 +98,14 @@ Restore, on the same server or on a new one where the same release is installed.
 ```bash
 cd /opt/libreekklesia
 sudo docker compose stop
-for volume in libreekklesia_data libreekklesia_media libreekklesia_site libreekklesia_caddy-data libreekklesia_caddy-config; do sudo find "/var/lib/docker/volumes/$volume/_data" -mindepth 1 -delete; done
-sudo tar --extract --gzip --numeric-owner --file "$HOME/libreekklesia-backup.tar.gz" --directory /var/lib/docker/volumes libreekklesia_data libreekklesia_media libreekklesia_site libreekklesia_caddy-data libreekklesia_caddy-config
+for volume in libreekklesia_data libreekklesia_media libreekklesia_site libreekklesia_caddy-data libreekklesia_caddy-config; do
+  sudo find "/var/lib/docker/volumes/$volume/_data" -mindepth 1 -delete
+  sudo tar --extract --gzip --numeric-owner --file "$HOME/libreekklesia-backup.tar.gz" --directory "/var/lib/docker/volumes/$volume/_data" --strip-components 2 "$volume/_data"
+done
 sudo docker compose start
 ```
 
-The `for` line empties the five volumes first. Without it the backup would be laid over what is there, and files newer than the backup would stay: pages that the restored database no longer knows, or helper files of the database that is being replaced. The `tar` line takes only those five volumes out of the backup, whatever else the file may hold.
+For each of the five volumes, the `find` line empties it first. Without that the backup would be laid over what is there, and files newer than the backup would stay: pages that the restored database no longer knows, or helper files of the database that is being replaced. The `tar` line then takes that volume's files out of the backup, and nothing else, and puts them inside the volume's own folder. So a backup file that someone has changed on the way cannot write anywhere else on the server. Restore only a backup that you made yourself and kept safe all the same: what it holds becomes the site.
 
 For a new server: put the saved `.env` in place before you run the installer, so that it keeps the old secret key and address. Then restore as above.
 

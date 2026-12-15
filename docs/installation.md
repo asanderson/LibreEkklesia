@@ -73,7 +73,7 @@ Options also work without `--yes`: the installer then asks only for what the opt
 
 In this order, and it stops at the first step that fails:
 
-1. Checks that it runs as root on Ubuntu 24.04 LTS, x86-64, and that `/opt/libreekklesia`, if it is there, belongs to root and only root can write to it.
+1. Checks that it runs as root on Ubuntu 24.04 LTS, x86-64, and that `/opt/libreekklesia`, if it is there, belongs to root with everything in it, and that nobody else can write to any of it or to a folder above it.
 2. Settles what to install: the site's address and the release. For a channel it asks GitHub which release that is; for `--version` it asks nothing.
 3. Refuses a release older than the one already installed.
 4. Downloads cosign, the tool that checks signatures, and checks it against a hash that is fixed in the installer.
@@ -84,7 +84,7 @@ In this order, and it stops at the first step that fails:
 9. Pulls the images by the digests in `release.json`, writes `/opt/libreekklesia/.env` and starts the containers. An earlier install's secret key, address and other settings are kept.
 10. Waits until the containers are healthy and the web server answers, then records the release as installed.
 
-Nothing on the server changes before step 7. If a signature or a hash does not check out, a first install leaves nothing behind, and a running install stays as it was.
+The server's packages, settings and containers do not change before step 7. If a signature or a hash does not check out, a first install removes the folder it made, and a running install stays as it was. All that can stay is the cache that cosign keeps in root's home folder (`/root/.sigstore`) and, in an existing install, a newer copy of cosign itself. From step 7 on, the uninstaller is in `/opt/libreekklesia` before anything else changes, so an install that fails at a later step can be taken off again ([Uninstall](#uninstall)).
 
 ## Where the installer comes from
 
@@ -158,7 +158,8 @@ Docker stays because other software may use it. If nothing else does: `sudo apt-
 | The installer says | What to do |
 |---|---|
 | "This installer supports Ubuntu 24.04 LTS on x86-64 only" | Use a server with that system, or see [Other systems](#other-systems). |
-| "/opt/libreekklesia must be a folder that belongs to root and that only root can write to" | Run the two commands it prints. The installer trusts what it finds in that folder. |
+| "/opt/libreekklesia must be a real folder that belongs to root, with everything in it …" | The installer trusts what it finds in that folder, so nobody but root may be able to change any of it. If you know every file in it, run the two commands it prints. If you do not, move the folder aside as it says and install afresh. |
+| "… is above /opt/libreekklesia, and someone other than root can change it" | Run the two commands it prints: whoever can change that folder could put another one in the install's place. |
 | "The package lists could not be updated … Trying again" | Nothing: a new server is often busy with its own first update. The installer tries for about two minutes, then stops. |
 | "There is no release on the public channel yet" | Run again with `--channel pilot`, or wait until the release has been out for 3 days. |
 | "cosign could not confirm that the Release workflow signed …" | Do not install. Try again later; if it repeats, report it as [`SECURITY.md`](../SECURITY.md) describes. |
@@ -166,8 +167,9 @@ Docker stays because other software may use it. If nothing else does: `sudo apt-
 | "… is larger than the … bytes it may be" | The same: a file of the release is not what it should be. |
 | "… needs a newer installer than this one" | Download that release's installer, as in [Install](#install), and run it. |
 | "The containers did not start" | Read the logs with the command it prints. A common cause is another web server holding port 80 or 443. |
+| "The install is unfinished …" | A first install stopped after it had begun to change the server. Fix what the error above it names and run the installer again, or take off what it did so far with the uninstaller, as the message says. |
 | "The web server does not answer for … on port 80" | Read Caddy's logs with the command it prints. |
-| "This server runs version …" | The release you asked for is older than the one installed. |
+| "Version … is on record for this server" | The release you asked for is older than the one installed, or older than the one whose data an uninstall kept. |
 
 The site answers but the browser warns about the certificate: with `localhost` that is expected, because the certificate comes from the server's own authority. With a real host name, check that the name points to this server and that ports 80 and 443 are open, then read Caddy's logs:
 
