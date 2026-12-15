@@ -136,6 +136,9 @@ DOWNLOAD_SECONDS = 900
 # against a signature or a signed hash.
 ROOT_UID = 0
 ROOT_HOME = "/root"
+# What the installer writes is for root to change and for nobody else, whatever umask it was
+# started with: the next run trusts these files.
+UMASK = 0o022
 # Ubuntu's own search path for commands run with sudo.
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
 PASSED_ON = (
@@ -195,9 +198,10 @@ class Host:
     def is_root(self) -> bool:
         return os.geteuid() == ROOT_UID
 
-    def private(self, folder: pathlib.Path) -> bool:
-        """Whether folder is a real folder, not a link, that belongs to root with everything in
-        it, and nobody else can write to any of it."""
+    def foreign(self, folder: pathlib.Path) -> pathlib.Path | None:
+        """What keeps folder from being root's alone, if anything does: folder itself, when it
+        is not a real folder of root's that nobody else can write to, or the first thing in it
+        that is not root's alone. None when all of it is."""
 
         def stop(error: OSError) -> None:
             raise error
@@ -205,14 +209,15 @@ class Host:
         try:
             found = folder.lstat()
             if not stat.S_ISDIR(found.st_mode) or not roots_alone(found):
-                return False
-            return all(
-                roots_alone(os.lstat(os.path.join(parent, name)))
-                for parent, folders, files in os.walk(folder, onerror=stop)
-                for name in (*folders, *files)
-            )
+                return folder
+            for parent, folders, files in os.walk(folder, onerror=stop):
+                for name in (*folders, *files):
+                    path = pathlib.Path(parent, name)
+                    if not roots_alone(path.lstat()):
+                        return path
         except OSError:
-            return False
+            return folder
+        return None
 
     def open_above(self, folder: pathlib.Path) -> pathlib.Path | None:
         """The first folder above folder that someone other than root can change, if there is
@@ -443,13 +448,14 @@ def check_server(host: Host) -> None:
             f"{above} is above {INSTALL_DIR}, and someone other than root can change it. To "
             f"make it root's alone: sudo chown root:root {above} && sudo chmod go-w {above}"
         )
-    if (folder.exists() or folder.is_symlink()) and not host.private(folder):
+    foreign = host.foreign(folder) if folder.exists() or folder.is_symlink() else None
+    if foreign is not None:
         raise InstallError(
             f"{INSTALL_DIR} must be a real folder that belongs to root, with everything in it, "
             "and nobody else may be able to write to any of it: the installer trusts what it "
-            f"finds there. If you know every file in it: sudo chown -R root:root {INSTALL_DIR} "
-            f"&& sudo chmod -R go-w {INSTALL_DIR}. If you do not, move it aside and install "
-            f"afresh: sudo mv {INSTALL_DIR} {INSTALL_DIR}.old"
+            f"finds there. {foreign} is not like that. If you know every file in the folder: "
+            f"sudo chown -R root:root {INSTALL_DIR} && sudo chmod -R go-w {INSTALL_DIR}. If you "
+            f"do not, move it aside and install afresh: sudo mv {INSTALL_DIR} {INSTALL_DIR}.old"
         )
 
 
@@ -1017,6 +1023,7 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None, host: Host | None = None) -> int:
     args = parser().parse_args(argv)
     host = host or Host()
+    os.umask(UMASK)
     options = Options(
         site=args.site,
         channel=args.channel,

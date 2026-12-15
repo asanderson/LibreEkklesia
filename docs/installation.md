@@ -158,7 +158,7 @@ Docker stays because other software may use it. If nothing else does: `sudo apt-
 | The installer says | What to do |
 |---|---|
 | "This installer supports Ubuntu 24.04 LTS on x86-64 only" | Use a server with that system, or see [Other systems](#other-systems). |
-| "/opt/libreekklesia must be a real folder that belongs to root, with everything in it …" | The installer trusts what it finds in that folder, so nobody but root may be able to change any of it. If you know every file in it, run the two commands it prints. If you do not, move the folder aside as it says and install afresh. |
+| "/opt/libreekklesia must be a real folder that belongs to root, with everything in it …" | The installer trusts what it finds in that folder, so nobody but root may be able to change any of it. The message names the first file or folder that is not root's alone. If you know every file in the folder, run the two commands it prints. If you do not, move the folder aside as it says and install afresh. |
 | "… is above /opt/libreekklesia, and someone other than root can change it" | Run the two commands it prints: whoever can change that folder could put another one in the install's place. |
 | "The package lists could not be updated … Trying again" | Nothing: a new server is often busy with its own first update. The installer tries for about two minutes, then stops. |
 | "There is no release on the public channel yet" | Run again with `--channel pilot`, or wait until the release has been out for 3 days. |

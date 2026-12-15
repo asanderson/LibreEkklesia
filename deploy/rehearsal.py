@@ -19,6 +19,7 @@ workflow then checks the site and runs the uninstaller as an operator would.
 import argparse
 import dataclasses
 import json
+import os
 import pathlib
 import shutil
 import stat
@@ -78,7 +79,13 @@ def stage(folder: pathlib.Path, manifest: dict[str, object]) -> None:
 def check(host: install.Host, plan: install.Plan) -> str:
     """Check what the install left on the machine; return the site's secret key."""
     folder = host.path(install.INSTALL_DIR)
-    expect(host.private(folder), f"{folder} is not root's alone to write to")
+    foreign = host.foreign(folder)
+    if foreign is not None:
+        found = foreign.lstat()
+        raise RehearsalError(
+            f"{foreign} is not root's alone: it belongs to user {found.st_uid} with the mode "
+            f"{stat.filemode(found.st_mode)}"
+        )
     for name, source in KIT.items():
         expect(
             install.file_hash(folder / name) == install.file_hash(source),
@@ -168,6 +175,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     cli.parse_args(argv)
     host = install.Host()
+    os.umask(install.UMASK)  # as the installer's own start does
     try:
         rehearse(host)
     except (RehearsalError, install.InstallError) as error:

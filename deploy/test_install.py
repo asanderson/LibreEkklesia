@@ -108,8 +108,8 @@ class FakeHost(install.Host):
     def is_root(self) -> bool:
         return self.root_user
 
-    def private(self, folder: pathlib.Path) -> bool:
-        return self.private_folder
+    def foreign(self, folder: pathlib.Path) -> pathlib.Path | None:
+        return None if self.private_folder else folder / "bin"
 
     def open_above(self, folder: pathlib.Path) -> pathlib.Path | None:
         return self.open_folder
@@ -226,6 +226,7 @@ class ServerTest(InstallTestCase):
         (host.folder / ".env").write_text("LIBREEKKLESIA_HOST=someone-elses.example.org\n")
         host.private_folder = False
         self.refused(host, "must be a real folder that belongs to root, with everything in it")
+        self.assertIn(f"{host.folder / 'bin'} is not like that.", host.output)
         self.assertIn("If you do not, move it aside and install afresh", host.output)
         self.assertEqual(host.commands, [])
 
@@ -698,6 +699,19 @@ class StartTest(InstallTestCase):
             host.output,
         )
 
+    def test_what_the_installer_writes_is_roots_alone_whatever_umask_it_was_started_with(
+        self,
+    ) -> None:
+        self.addCleanup(os.umask, os.umask(0o000))
+        host = self.host()
+        self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 0, host.output)
+        written = [host.folder, *host.folder.rglob("*"), host.path(install.APT_CONF)]
+        self.assertGreater(len(written), 7)
+        for path in written:
+            mode = path.stat().st_mode
+            self.assertFalse(mode & (stat.S_IWGRP | stat.S_IWOTH), f"{path} {stat.filemode(mode)}")
+        self.assertEqual(stat.S_IMODE((host.folder / ".env").stat().st_mode), 0o600)
+
     def test_a_web_server_that_does_not_answer_is_an_error(self) -> None:
         host = self.host(failing=["port 80"])
         self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
@@ -881,13 +895,13 @@ class RealHostTest(unittest.TestCase):
             folder.chmod(0o755)
         return top
 
-    def test_a_folder_is_private_only_with_everything_in_it(self) -> None:
+    def test_a_folder_is_roots_alone_only_with_everything_in_it(self) -> None:
         # Whoever runs the tests stands in for root.
         with mock.patch.object(install, "ROOT_UID", os.getuid()):
             top = self.tree()
-            self.assertTrue(self.host.private(top))
+            self.assertIsNone(self.host.foreign(top))
             (top / "link").symlink_to("/etc/passwd")
-            self.assertTrue(self.host.private(top), "a link of root's own")
+            self.assertIsNone(self.host.foreign(top), "a link of root's own")
             for name, mode, why in (
                 ("bin/cosign", 0o775, "a file in a folder below that the group can write to"),
                 ("bin", 0o757, "a folder below that others can write to"),
@@ -897,16 +911,17 @@ class RealHostTest(unittest.TestCase):
                 with self.subTest(why=why):
                     before = stat.S_IMODE((top / name).stat().st_mode)
                     (top / name).chmod(mode)
-                    self.assertFalse(self.host.private(top))
+                    # The one thing that is not root's alone is named.
+                    self.assertEqual(self.host.foreign(top), top / name if name != "." else top)
                     (top / name).chmod(before)
-                    self.assertTrue(self.host.private(top))
+                    self.assertIsNone(self.host.foreign(top))
             link = self.folder / "linked"
             link.symlink_to(top)
-            self.assertFalse(self.host.private(link), "a link in the folder's place")
-            self.assertFalse(self.host.private(top / "compose.yaml"), "a file")
-            self.assertFalse(self.host.private(self.folder / "missing"))
+            self.assertEqual(self.host.foreign(link), link, "a link in the folder's place")
+            self.assertEqual(self.host.foreign(top / "compose.yaml"), top / "compose.yaml")
+            self.assertEqual(self.host.foreign(self.folder / "missing"), self.folder / "missing")
         with mock.patch.object(install, "ROOT_UID", os.getuid() + 1):
-            self.assertFalse(self.host.private(top), "someone else's files")
+            self.assertEqual(self.host.foreign(top), top, "someone else's files")
 
     def test_a_folder_above_that_others_can_change_is_found(self) -> None:
         folder = pathlib.Path("/opt/libreekklesia")
