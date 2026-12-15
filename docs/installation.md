@@ -73,7 +73,7 @@ Options also work without `--yes`: the installer then asks only for what the opt
 
 In this order, and it stops at the first step that fails:
 
-1. Checks that it runs as root on Ubuntu 24.04 LTS, x86-64, and that `/opt/libreekklesia`, if it is there, belongs to root with everything in it, and that nobody else can write to any of it or to a folder above it.
+1. Checks that it runs as root on Ubuntu 24.04 LTS, x86-64, and that `/opt/libreekklesia`, if it is there, belongs to root with everything in it, holds nothing but files and folders, and that nobody else can write to any of it or to a folder above it.
 2. Settles what to install: the site's address and the release. For a channel it asks GitHub which release that is; for `--version` it asks nothing.
 3. Refuses a release older than the one already installed.
 4. Downloads cosign, the tool that checks signatures, and checks it against a hash that is fixed in the installer.
@@ -158,7 +158,7 @@ Docker stays because other software may use it. If nothing else does: `sudo apt-
 | The installer says | What to do |
 |---|---|
 | "This installer supports Ubuntu 24.04 LTS on x86-64 only" | Use a server with that system, or see [Other systems](#other-systems). |
-| "/opt/libreekklesia must be a real folder that belongs to root, with everything in it …" | The installer trusts what it finds in that folder, so nobody but root may be able to change any of it. The message names the first file or folder that is not root's alone. If you know every file in the folder, run the two commands it prints. If you do not, move the folder aside as it says and install afresh. |
+| "/opt/libreekklesia must be a real folder that belongs to root, with everything in it …" | The installer trusts what it finds in that folder, so nobody but root may be able to change any of it. The message names the first thing in it that is not root's alone. A link counts as that whoever owns it, since a link can lead to a file that someone else can change. If you know every file in the folder, run the two commands it prints. If you do not, move the folder aside as it says and install afresh. |
 | "… is above /opt/libreekklesia, and someone other than root can change it" | Run the two commands it prints: whoever can change that folder could put another one in the install's place. |
 | "The package lists could not be updated … Trying again" | Nothing: a new server is often busy with its own first update. The installer tries for about two minutes, then stops. |
 | "There is no release on the public channel yet" | Run again with `--channel pilot`, or wait until the release has been out for 3 days. |

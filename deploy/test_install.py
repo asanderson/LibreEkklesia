@@ -451,6 +451,43 @@ class ChecksTest(InstallTestCase):
         self.nothing_installed(host, "not the pinned sha256:")
         self.assertEqual(host.commands, [])
 
+    def test_an_earlier_cosign_is_used_again_but_as_a_new_file(self) -> None:
+        self.install(self.host(), "--yes", "--version", "0.1.0")
+        cosign = self.host().folder / "bin" / "cosign"
+        # Somebody who had the earlier file open keeps that file, not the one that runs next.
+        with cosign.open("rb") as held:
+            host = self.host()
+            self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 0, host.output)
+            self.assertNotIn(install.COSIGN_URL, host.limits, "it was not downloaded again")
+            self.assertFalse(os.path.samestat(os.fstat(held.fileno()), cosign.stat()))
+        self.assertEqual(cosign.read_bytes(), COSIGN)
+        self.assertEqual(stat.filemode(cosign.stat().st_mode), "-rwx------")
+
+    def test_an_earlier_cosign_with_another_hash_is_replaced_by_a_download(self) -> None:
+        self.install(self.host(), "--yes", "--version", "0.1.0")
+        cosign = self.host().folder / "bin" / "cosign"
+        cosign.write_bytes(b"changed since")
+        host = self.host()
+        self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 0, host.output)
+        self.assertIn(install.COSIGN_URL, host.limits)
+        self.assertEqual(cosign.read_bytes(), COSIGN)
+
+    def test_a_folder_that_is_refused_is_never_pointed_at(self) -> None:
+        # Someone else's folder, with an uninstaller in it and no release on record: the
+        # message after a fault must not send the operator to run that script.
+        host = self.host()
+        host.folder.mkdir(parents=True)
+        (host.folder / "uninstall.py").write_text("# somebody else's")
+        host.private_folder = False
+        self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
+        self.assertIn("is not like that", host.output)
+        self.assertNotIn("uninstall.py", host.said[-1])
+        self.assertNotIn("The install is unfinished", host.output)
+        # The same before the checks have passed, in a folder that is root's alone.
+        host = self.host(failing=["verify-blob"])
+        self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
+        self.assertNotIn("The install is unfinished", host.output)
+
     def test_stopping_during_the_checks_leaves_a_first_install_without_a_trace(self) -> None:
         host = self.host()
         host.interrupt = f"{DOWNLOADS}/v0.1.0/compose.yaml"
@@ -829,7 +866,13 @@ class RealHostTest(unittest.TestCase):
         with mock.patch.object(os, "removexattr") as removed:
             install.make_folder(folder)
         self.assertEqual(stat.filemode(folder.stat().st_mode), "drwxr-xr-x")
-        removed.assert_called_once_with(folder, "system.posix_acl_default")
+        self.assertEqual(
+            removed.call_args_list,
+            [
+                mock.call(folder, "system.posix_acl_default"),
+                mock.call(folder, "system.posix_acl_access"),
+            ],
+        )
         # A folder without such permissions, or a file system without them, is fine.
         other = self.folder / "other"
         with mock.patch.object(os, "removexattr", side_effect=OSError(61, "No data available")):
@@ -969,8 +1012,15 @@ class RealHostTest(unittest.TestCase):
         with mock.patch.object(install, "ROOT_UID", os.getuid()):
             top = self.tree()
             self.assertIsNone(self.host.foreign(top))
-            (top / "link").symlink_to("/etc/passwd")
-            self.assertIsNone(self.host.foreign(top), "a link of root's own")
+            # A link, even one of root's own, can lead to a file that someone else can change.
+            for name, leads_to in (("link", "/etc/passwd"), ("bin/link", top / "compose.yaml")):
+                (top / name).symlink_to(leads_to)
+                self.assertEqual(self.host.foreign(top), top / name)
+                (top / name).unlink()
+            os.mkfifo(top / "pipe", 0o600)
+            self.assertEqual(self.host.foreign(top), top / "pipe", "neither a file nor a folder")
+            (top / "pipe").unlink()
+            self.assertIsNone(self.host.foreign(top))
             for name, mode, why in (
                 ("bin/cosign", 0o775, "a file in a folder below that the group can write to"),
                 ("bin", 0o757, "a folder below that others can write to"),
@@ -994,12 +1044,26 @@ class RealHostTest(unittest.TestCase):
 
     def test_a_folder_above_that_others_can_change_is_found(self) -> None:
         folder = pathlib.Path("/opt/libreekklesia")
-        for above, expected in (
-            ({"/opt": found(stat.S_IFDIR | 0o755, 0), "/": found(stat.S_IFDIR | 0o755, 0)}, None),
-            ({"/opt": found(stat.S_IFDIR | 0o775, 0), "/": found(stat.S_IFDIR | 0o755, 0)}, "/opt"),
-            ({"/opt": found(stat.S_IFDIR | 0o755, 7), "/": found(stat.S_IFDIR | 0o755, 0)}, "/opt"),
-            ({"/opt": found(stat.S_IFDIR | 0o755, 0), "/": found(stat.S_IFDIR | 0o777, 0)}, "/"),
-            ({"/": found(stat.S_IFDIR | 0o755, 0)}, None),  # /opt is not there yet
+        good, link = found(stat.S_IFDIR | 0o755, 0), found(stat.S_IFLNK | 0o777, 0)
+        for above, leads_to, expected in (
+            ({"/opt": good, "/": good}, None, None),
+            ({"/opt": found(stat.S_IFDIR | 0o775, 0), "/": good}, None, "/opt"),
+            ({"/opt": found(stat.S_IFDIR | 0o755, 7), "/": good}, None, "/opt"),
+            ({"/opt": good, "/": found(stat.S_IFDIR | 0o777, 0)}, None, "/"),
+            ({"/": good}, None, None),  # /opt is not there yet
+            # /opt is a link of root's: every folder above where it leads counts too.
+            ({"/opt": link, "/": good, "/srv/apps": good, "/srv": good}, "/srv/apps", None),
+            (
+                {
+                    "/opt": link,
+                    "/": good,
+                    "/srv/apps": good,
+                    "/srv": found(stat.S_IFDIR | 0o775, 0),
+                },
+                "/srv/apps",
+                "/srv",
+            ),
+            ({"/opt": found(stat.S_IFLNK | 0o777, 7), "/": good}, "/srv/apps", "/opt"),
         ):
 
             def stats(
@@ -1011,9 +1075,11 @@ class RealHostTest(unittest.TestCase):
                     raise FileNotFoundError(str(path))
                 return above[str(path)]
 
+            real = f"{leads_to or '/opt'}/libreekklesia"
             with (
                 self.subTest(above={name: oct(each.st_mode) for name, each in above.items()}),
-                mock.patch.object(pathlib.Path, "stat", autospec=True, side_effect=stats),
+                mock.patch.object(pathlib.Path, "lstat", autospec=True, side_effect=stats),
+                mock.patch.object(os.path, "realpath", return_value=real),
             ):
                 found_above = self.host.open_above(folder)
                 self.assertEqual(found_above and str(found_above), expected)

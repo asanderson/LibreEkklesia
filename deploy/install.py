@@ -152,7 +152,8 @@ FOLDER_MODE = 0o755
 ROOT_ONLY = 0o600
 ROOT_ONLY_PROGRAM = 0o700
 FOR_ALL_TO_READ = 0o644
-DEFAULT_ACL = "system.posix_acl_default"
+# What a folder hands down to what is made in it, and what it was handed itself.
+HANDED_DOWN = ("system.posix_acl_default", "system.posix_acl_access")
 # Ubuntu's own search path for commands run with sudo.
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
 PASSED_ON = (
@@ -206,10 +207,11 @@ def make_folder(folder: pathlib.Path) -> None:
     if folder.is_dir():
         return
     folder.mkdir(mode=FOLDER_MODE, parents=True)
+    for name in HANDED_DOWN:
+        # It had none, or the file system has no such thing: both are fine.
+        with contextlib.suppress(OSError):
+            os.removexattr(folder, name)
     folder.chmod(FOLDER_MODE)
-    # It had none, or the file system has no such thing: both are fine.
-    with contextlib.suppress(OSError):
-        os.removexattr(folder, DEFAULT_ACL)
 
 
 def new_file(path: pathlib.Path) -> int:
@@ -259,7 +261,11 @@ class Host:
             for parent, folders, files in os.walk(folder, onerror=stop):
                 for name in (*folders, *files):
                     path = pathlib.Path(parent, name)
-                    if not roots_alone(path.lstat()):
+                    found = path.lstat()
+                    # An install holds files and folders only. A link, even one of root's,
+                    # can lead to a file that someone else is still able to change.
+                    plain = stat.S_ISREG(found.st_mode) or stat.S_ISDIR(found.st_mode)
+                    if not plain or not roots_alone(found):
                         return path
         except OSError:
             return folder
@@ -267,10 +273,12 @@ class Host:
 
     def open_above(self, folder: pathlib.Path) -> pathlib.Path | None:
         """The first folder above folder that someone other than root can change, if there is
-        one. Whoever can change it can put another folder in folder's place."""
-        for parent in folder.parents:
+        one. Whoever can change it can put another folder in folder's place. Where a folder
+        above is a link, the link counts and so does every folder above where it leads."""
+        above = [*folder.parents, *pathlib.Path(os.path.realpath(folder)).parents]
+        for parent in above:
             try:
-                if not roots_alone(parent.stat()):
+                if not roots_alone(parent.lstat()):
                     return parent
             except OSError:
                 continue  # not there yet: the installer makes it, as root
@@ -650,20 +658,33 @@ def prepare_server(host: Host, plan: Plan) -> None:
     put(apt_conf(plan).encode(), path, FOR_ALL_TO_READ)
 
 
+def copy(source: pathlib.Path, destination: pathlib.Path) -> str:
+    """Copy source into destination, made as a new file for root alone; return the sha256 hash
+    of what was written."""
+    digest = hashlib.sha256()
+    with source.open("rb") as data, open(new_file(destination), "wb") as file:
+        while chunk := data.read(1024 * 1024):
+            digest.update(chunk)
+            file.write(chunk)
+    return f"sha256:{digest.hexdigest()}"
+
+
 def install_cosign(host: Host) -> pathlib.Path:
-    """Put the pinned cosign in the install folder, unless it is there already."""
+    """Put the pinned cosign in the install folder: an earlier run's copy if its hash is the
+    pinned one, else a download. Either way the program that will run is a new file, whose hash
+    was taken as it was written: nobody who had the earlier file open can change this one."""
+    pinned = f"sha256:{COSIGN_SHA256}"
     target = host.path(INSTALL_DIR) / "bin" / "cosign"
-    if target.is_file() and file_hash(target) == f"sha256:{COSIGN_SHA256}":
-        return target
     make_folder(target.parent)
     partial = target.with_name("cosign.partial")
-    found = host.download(COSIGN_URL, partial, limit=COSIGN_FILE)
-    if found != f"sha256:{COSIGN_SHA256}":
-        partial.unlink()
-        raise InstallError(
-            f"cosign {COSIGN_VERSION} from {COSIGN_URL} has the hash {found}, not the pinned "
-            f"sha256:{COSIGN_SHA256}. LibreEkklesia was not installed or changed."
-        )
+    if not target.is_file() or copy(target, partial) != pinned:
+        found = host.download(COSIGN_URL, partial, limit=COSIGN_FILE)
+        if found != pinned:
+            partial.unlink()
+            raise InstallError(
+                f"cosign {COSIGN_VERSION} from {COSIGN_URL} has the hash {found}, not the pinned "
+                f"{pinned}. LibreEkklesia was not installed or changed."
+            )
     partial.chmod(ROOT_ONLY_PROGRAM)
     partial.replace(target)
     return target
@@ -955,7 +976,15 @@ def start(host: Host, plan: Plan, manifest: Mapping[str, Any], staged: pathlib.P
         put((staged / name).read_bytes(), folder / name)
 
 
-def install(host: Host, options: Options) -> None:
+@dataclass
+class Progress:
+    """How far an install got, for what is said after a fault."""
+
+    changing: bool = False  # every check has passed, and the server has begun to change
+
+
+def install(host: Host, options: Options, progress: Progress | None = None) -> None:
+    progress = progress or Progress()
     check_server(host)
     plan = settle(host, options)
     earlier = installed_version(host)
@@ -978,7 +1007,7 @@ def install(host: Host, options: Options) -> None:
             cosign = install_cosign(host)
             manifest = fetch_release(host, cosign, tag, staged)
             # Every check has passed. Only now does the server change.
-            checked = True
+            checked = progress.changing = True
             place_uninstaller(host, staged)
             host.say("Preparing the server: Docker and automatic security updates.")
             prepare_server(host, plan)
@@ -1001,11 +1030,13 @@ def install(host: Host, options: Options) -> None:
     host.say(f"To remove it: sudo python3 -I {INSTALL_DIR}/uninstall.py")
 
 
-def say_how_to_undo(host: Host) -> None:
-    """After a fault: if a first install got past its checks and then stopped, say how to take
-    off what it did. The uninstaller is there and no release is on record yet."""
+def say_how_to_undo(host: Host, progress: Progress) -> None:
+    """After a fault: if a first install got past its checks in this run and then stopped, say
+    how to take off what it did. The uninstaller it checked is there, and no release is on
+    record yet. Before the checks have passed, nothing in the folder is pointed at."""
     folder = host.path(INSTALL_DIR)
-    if (folder / UNINSTALLER).is_file() and not (folder / MANIFEST).is_file():
+    unfinished = (folder / UNINSTALLER).is_file() and not (folder / MANIFEST).is_file()
+    if progress.changing and unfinished:
         host.say(
             "The install is unfinished. Run the installer again once the cause is fixed, or take "
             f"off what it did so far: sudo python3 -I {INSTALL_DIR}/uninstall.py"
@@ -1074,28 +1105,29 @@ def main(argv: Sequence[str] | None = None, host: Host | None = None) -> int:
         reboot_time=args.reboot_time,
         yes=args.yes,
     )
+    progress = Progress()
     try:
-        install(host, options)
+        install(host, options, progress)
     except Declined as declined:
         host.say(str(declined))
         return 1
     except InstallError as error:
         host.say(f"error: {error}")
-        say_how_to_undo(host)
+        say_how_to_undo(host, progress)
         return 1
     except subprocess.CalledProcessError as error:
         host.say(f"error: this command failed: {' '.join(map(str, error.cmd))}")
-        say_how_to_undo(host)
+        say_how_to_undo(host, progress)
         return 1
     except (KeyboardInterrupt, EOFError):
         host.say()
         host.say("Stopped.")
-        say_how_to_undo(host)
+        say_how_to_undo(host, progress)
         return 130
     except (OSError, http.client.HTTPException) as error:
         # A full disk, a file that cannot be written, a broken connection: said plainly.
         host.say(f"error: {error}")
-        say_how_to_undo(host)
+        say_how_to_undo(host, progress)
         return 1
     return 0
 
