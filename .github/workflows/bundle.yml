@@ -127,6 +127,9 @@ jobs:
       - name: Make /opt root's alone, as it is on a server
         run: |
           stat --format 'before: %U:%G %a %n' /opt
+          # For the record: permissions that /opt hands down to what is made in it. The
+          # installer takes them off its own folder (deploy/install.py, make_folder).
+          getfacl --absolute-names /opt 2>/dev/null || echo "getfacl is not here"
           sudo chown root:root /opt && sudo chmod go-w /opt
 
       - name: Install with the installer's own steps, twice

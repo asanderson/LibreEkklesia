@@ -699,18 +699,43 @@ class StartTest(InstallTestCase):
             host.output,
         )
 
-    def test_what_the_installer_writes_is_roots_alone_whatever_umask_it_was_started_with(
+    def written(self, host: FakeHost) -> dict[str, str]:
+        """What an install wrote, each with its permissions."""
+        paths = [host.folder, *host.folder.rglob("*"), host.path(install.APT_CONF)]
+        return {
+            str(path.relative_to(self.root)): stat.filemode(path.stat().st_mode) for path in paths
+        }
+
+    def test_the_installer_sets_its_own_umask(self) -> None:
+        self.addCleanup(os.umask, os.umask(0o000))
+        self.install(self.host(), "--yes", "--version", "0.1.0")
+        self.assertEqual(os.umask(0o000), 0o022)
+
+    def test_what_the_installer_writes_is_roots_alone_whatever_new_files_get_by_default(
         self,
     ) -> None:
+        # A folder can hand permissions down that outrank the umask. A umask of nothing that
+        # the installer cannot change stands in for that here: every file must get its
+        # permissions outright.
         self.addCleanup(os.umask, os.umask(0o000))
         host = self.host()
-        self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 0, host.output)
-        written = [host.folder, *host.folder.rglob("*"), host.path(install.APT_CONF)]
-        self.assertGreater(len(written), 7)
-        for path in written:
-            mode = path.stat().st_mode
-            self.assertFalse(mode & (stat.S_IWGRP | stat.S_IWOTH), f"{path} {stat.filemode(mode)}")
-        self.assertEqual(stat.S_IMODE((host.folder / ".env").stat().st_mode), 0o600)
+        with mock.patch.object(os, "umask"):
+            self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 0, host.output)
+        self.assertEqual(
+            self.written(host),
+            {
+                "opt/libreekklesia": "drwxr-xr-x",
+                "opt/libreekklesia/bin": "drwxr-xr-x",
+                "opt/libreekklesia/bin/cosign": "-rwxr-xr-x",
+                "opt/libreekklesia/.env": "-rw-------",
+                "opt/libreekklesia/compose.yaml": "-rw-r--r--",
+                "opt/libreekklesia/install.py": "-rw-r--r--",
+                "opt/libreekklesia/uninstall.py": "-rw-r--r--",
+                "opt/libreekklesia/release.json": "-rw-r--r--",
+                "opt/libreekklesia/release.json.sigstore.json": "-rw-r--r--",
+                "etc/apt/apt.conf.d/52libreekklesia": "-rw-r--r--",
+            },
+        )
 
     def test_a_web_server_that_does_not_answer_is_an_error(self) -> None:
         host = self.host(failing=["port 80"])
@@ -772,6 +797,47 @@ class RealHostTest(unittest.TestCase):
         data = b"x" * (3 * 1024 * 1024 + 5)
         self.assertEqual(self.download(Response(data)), sha(data))
         self.assertEqual(self.target.read_bytes(), data)
+
+    def test_a_download_is_roots_alone_from_its_first_moment(self) -> None:
+        self.addCleanup(os.umask, os.umask(0o000))
+        self.target.write_text("left by an earlier run, open to all")
+        self.target.chmod(0o666)
+        self.download(Response(b"new"))
+        self.assertEqual(self.target.read_bytes(), b"new")
+        self.assertEqual(stat.filemode(self.target.stat().st_mode), "-rw-------")
+
+    def test_a_file_is_put_in_place_whole_and_with_its_permissions(self) -> None:
+        self.addCleanup(os.umask, os.umask(0o000))
+        target = self.folder / "compose.yaml"
+        target.write_text("the earlier one")
+        target.chmod(0o666)
+        install.put(b"the new one", target)
+        self.assertEqual(target.read_bytes(), b"the new one")
+        self.assertEqual(stat.filemode(target.stat().st_mode), "-rw-r--r--")
+        install.put(b"a secret", self.folder / ".env", install.SECRET_MODE)
+        self.assertEqual(stat.filemode((self.folder / ".env").stat().st_mode), "-rw-------")
+        self.assertEqual(
+            sorted(path.name for path in self.folder.iterdir()), [".env", "compose.yaml"]
+        )
+
+    def test_a_new_folder_is_roots_alone_and_hands_nothing_down(self) -> None:
+        self.addCleanup(os.umask, os.umask(0o000))
+        folder = self.folder / "opt" / "libreekklesia"
+        with mock.patch.object(os, "removexattr") as removed:
+            install.make_folder(folder)
+        self.assertEqual(stat.filemode(folder.stat().st_mode), "drwxr-xr-x")
+        removed.assert_called_once_with(folder, "system.posix_acl_default")
+        # A folder without such permissions, or a file system without them, is fine.
+        other = self.folder / "other"
+        with mock.patch.object(os, "removexattr", side_effect=OSError(61, "No data available")):
+            install.make_folder(other)
+        self.assertTrue(other.is_dir())
+        # A folder that is there is left as it is.
+        other.chmod(0o700)
+        with mock.patch.object(os, "removexattr") as removed:
+            install.make_folder(other)
+        self.assertEqual(stat.filemode(other.stat().st_mode), "drwx------")
+        removed.assert_not_called()
 
     def test_only_https_addresses_are_downloaded(self) -> None:
         with self.assertRaisesRegex(install.InstallError, "not an https address"):

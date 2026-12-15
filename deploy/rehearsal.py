@@ -139,7 +139,7 @@ def rehearse(host: install.Host) -> None:
             f"The image {image} is here. Remove that name, or a start would not show that "
             "Compose takes the images from .env.",
         )
-    folder.mkdir(mode=0o755)
+    install.make_folder(folder)
     with tempfile.TemporaryDirectory(dir=folder) as staging:
         staged = pathlib.Path(staging)
         stage(staged, manifest)

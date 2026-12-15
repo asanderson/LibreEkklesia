@@ -46,6 +46,7 @@ if __name__ == "__main__" and script_folder_is_searched():
     del sys.path[0]
 
 import argparse
+import contextlib
 import hashlib
 import http.client
 import json
@@ -136,9 +137,17 @@ DOWNLOAD_SECONDS = 900
 # against a signature or a signed hash.
 ROOT_UID = 0
 ROOT_HOME = "/root"
-# What the installer writes is for root to change and for nobody else, whatever umask it was
-# started with: the next run trusts these files.
+# What the installer writes is for root to change and for nobody else: the next run trusts
+# these files. Three things could say otherwise, and the installer leaves none of them a say.
+# The umask it was started with: it sets its own. Permissions that a folder hands down to what
+# is made in it (a default ACL), which outrank the umask: it takes them off its own folder.
+# And the moment between making a file and setting its permissions: it makes each file with its
+# permissions, under another name, and then moves it into place.
 UMASK = 0o022
+FOLDER_MODE = 0o755
+FILE_MODE = 0o644
+SECRET_MODE = 0o600
+DEFAULT_ACL = "system.posix_acl_default"
 # Ubuntu's own search path for commands run with sudo.
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
 PASSED_ON = (
@@ -184,6 +193,36 @@ def roots_alone(found: os.stat_result) -> bool:
     if found.st_uid != ROOT_UID:
         return False
     return stat.S_ISLNK(found.st_mode) or not found.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+
+
+def make_folder(folder: pathlib.Path) -> None:
+    """Make folder, with the folders above it, unless it is there. A new one is root's alone to
+    write to, and hands no permissions of its own down to what is made in it."""
+    if folder.is_dir():
+        return
+    folder.mkdir(mode=FOLDER_MODE, parents=True)
+    folder.chmod(FOLDER_MODE)
+    # It had none, or the file system has no such thing: both are fine.
+    with contextlib.suppress(OSError):
+        os.removexattr(folder, DEFAULT_ACL)
+
+
+def new_file(path: pathlib.Path, mode: int) -> int:
+    """Make path as a new, empty file with exactly these permissions from its first moment,
+    and return it open for writing. Whatever was there before is removed first."""
+    path.unlink(missing_ok=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    os.fchmod(descriptor, mode)
+    return descriptor
+
+
+def put(data: bytes, target: pathlib.Path, mode: int = FILE_MODE) -> None:
+    """Write data as target: made under another name with its permissions, then moved into
+    place, so that target is never there half written or open to others."""
+    partial = target.with_name(f"{target.name}.partial")
+    with open(new_file(partial, mode), "wb") as file:
+        file.write(data)
+    partial.replace(target)
 
 
 class Host:
@@ -290,7 +329,7 @@ class Host:
         try:
             with (
                 urllib.request.urlopen(request, timeout=60) as response,  # noqa: S310
-                destination.open("wb") as file,
+                open(new_file(destination, SECRET_MODE), "wb") as file,
             ):
                 # read1 returns what has arrived, so a slow sender cannot stretch the time
                 # limit by the length of one large read.
@@ -601,7 +640,7 @@ def prepare_server(host: Host, plan: Plan) -> None:
         raise InstallError("Docker is installed but not running: start it, then run this again.")
     path = host.path(APT_CONF)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(apt_conf(plan))
+    put(apt_conf(plan).encode(), path)
 
 
 def install_cosign(host: Host) -> pathlib.Path:
@@ -609,7 +648,7 @@ def install_cosign(host: Host) -> pathlib.Path:
     target = host.path(INSTALL_DIR) / "bin" / "cosign"
     if target.is_file() and file_hash(target) == f"sha256:{COSIGN_SHA256}":
         return target
-    target.parent.mkdir(parents=True, exist_ok=True)
+    make_folder(target.parent)
     partial = target.with_name("cosign.partial")
     found = host.download(COSIGN_URL, partial, limit=COSIGN_FILE)
     if found != f"sha256:{COSIGN_SHA256}":
@@ -823,11 +862,7 @@ def write_env(host: Host, plan: Plan, manifest: Mapping[str, Any]) -> None:
         settings[f"LIBREEKKLESIA_{name.upper()}_IMAGE"] = manifest["images"][name]
     text = "# Written by the LibreEkklesia installer. Keep it secret: it holds the site's key.\n"
     text += "".join(f"{key}={value}\n" for key, value in settings.items())
-    partial = path.with_name(".env.partial")
-    partial.touch(mode=0o600)
-    partial.chmod(0o600)
-    partial.write_text(text)
-    partial.replace(path)
+    put(text.encode(), path, SECRET_MODE)
 
 
 def compose(host: Host, *arguments: str) -> list[str]:
@@ -853,7 +888,7 @@ def place_uninstaller(host: Host, staged: pathlib.Path) -> None:
     taken off again."""
     target = host.path(INSTALL_DIR) / UNINSTALLER
     if not target.exists():
-        shutil.copyfile(staged / UNINSTALLER, target)
+        put((staged / UNINSTALLER).read_bytes(), target)
 
 
 def pull(host: Host, manifest: Mapping[str, Any]) -> None:
@@ -876,7 +911,7 @@ def start(host: Host, plan: Plan, manifest: Mapping[str, Any], staged: pathlib.P
             # the worker anyway.
             host.succeeds(["docker", "compose", "--project-name", PROJECT, "stop", "worker"])
     for name in KIT:
-        shutil.copyfile(staged / name, folder / name)
+        put((staged / name).read_bytes(), folder / name)
     write_env(host, plan, manifest)
     try:
         host.run(
@@ -910,7 +945,7 @@ def start(host: Host, plan: Plan, manifest: Mapping[str, Any], staged: pathlib.P
     # Only now is this the installed release. After a failed start the record still names the
     # earlier version, so that one can be installed again.
     for name in (MANIFEST, BUNDLE):
-        shutil.copyfile(staged / name, folder / name)
+        put((staged / name).read_bytes(), folder / name)
 
 
 def install(host: Host, options: Options) -> None:
@@ -927,7 +962,7 @@ def install(host: Host, options: Options) -> None:
         )
     folder = host.path(INSTALL_DIR)
     fresh = not folder.exists()
-    folder.mkdir(mode=0o755, parents=True, exist_ok=True)
+    make_folder(folder)
     checked = False
     try:
         with tempfile.TemporaryDirectory(dir=folder) as staging:
