@@ -7,7 +7,7 @@ A release is:
 - two container images in the GitHub container registry, `ghcr.io/asanderson/libreekklesia-web` (Django, Gunicorn and the task worker) and `ghcr.io/asanderson/libreekklesia-caddy` (Caddy with the browser app), for x86-64 Linux;
 - `release.json`, which names the release's version, tag, commit and source, its images by digest and the hashes of its bills of materials and of its install kit, attached to the GitHub release with its Sigstore signature bundle, `release.json.sigstore.json`;
 - three bills of materials in SPDX JSON, also attached: `web.spdx.json`, `caddy.spdx.json` and `browser-app.spdx.json` (the browser app's packages, which the Caddy image carries bundled into one script).
-- the install kit, also attached: `install.py`, `uninstall.py` and `compose.yaml`, which put the release on a server and take it off again ([`installation.md`](installation.md)).
+- the install kit, also attached: `install.py`, `uninstall.py` and `compose.yaml`, which put the release on a server and take it off again ([`installation.md`](installation.md)). An installer takes these files only after it has checked the signature on `release.json`. The first copy of `install.py` on a new server comes from the repository at the release's tag instead: an attached file can be replaced by anyone who may edit the release, and a tag cannot.
 
 ## Versions
 
@@ -15,7 +15,7 @@ Semantic versioning from 0.1.0 (owner, 10 December 2026). Versions stay at 0.x t
 
 ## Release tags
 
-A release tag is what gets images signed for every install, so only the owner can create, move or delete one (owner, 10 December 2026). Agent sessions act on GitHub as the owner, so being the repository's admin is not enough: the tag ruleset lets only the release key through, a deploy key kept on the owner's computer. Agents never create, move or delete tags or releases.
+A release tag is what gets images signed for every install, and it is where a new server gets its installer from, so only the owner can create, move or delete one (owner, 10 December 2026). Agent sessions act on GitHub as the owner, so being the repository's admin is not enough: the tag ruleset lets only the release key through, a deploy key kept on the owner's computer. Agents never create, move or delete tags or releases.
 
 ## Cut a release
 
@@ -29,11 +29,11 @@ A release tag is what gets images signed for every install, so only the owner ca
    ```
 
 3. On GitHub, open Releases, choose "Draft a new release", pick the existing tag `v0.1.0`, add a title and notes, tick "Set as a pre-release", and publish. Never publish a draft release you didn't write.
-4. The Release workflow runs for about a quarter of an hour. It makes the release a pre-release, checks that the tag points into `main`, builds the images twice and compares them, pushes and signs them, checks the signatures as an install would, attaches `release.json`, its signature, the bills of materials and the install kit, and marks the pre-releases it replaces. Last, it installs the release from its own kit on a fresh runner and removes it again.
+4. The Release workflow runs for about a quarter of an hour. It makes the release a pre-release, checks that the tag points into `main`, builds the images twice and compares them, pushes and signs them, checks the signatures as an install would, attaches `release.json`, its signature, the bills of materials and the install kit, and marks the pre-releases it replaces. Last, it installs the release on a fresh runner, with the installer fetched as an operator fetches it, and removes it again.
 
 If the workflow fails, installs see nothing, because they act only on releases with a signed `release.json`. Re-run it for a passing fault, such as a network error. Otherwise pull the release (below), fix the cause on `main` and release the next patch version: a release always runs the workflow from its own tagged commit.
 
-The last job, "Install the release", runs after the files are attached. If it is the one that fails, the pilot can already see the release: pull it, unless the fault is plainly the runner's and a re-run of the job passes.
+The last job, "Install the release", runs after the files are attached. If it is the one that fails, the pilot can already see the release: pull it, unless the fault is plainly the runner's and a re-run of the job passes. Until the whole run has passed, the Promote workflow leaves the release on the pilot channel.
 
 The first release stops at "Check that installs can pull the images without signing in": the registry creates both packages as private. Open each package (`libreekklesia-web`, `libreekklesia-caddy`) from the repository's Packages list, make it public in its settings, then re-run the failed job.
 
@@ -42,7 +42,7 @@ The first release stops at "Check that installs can pull the images without sign
 - **Pilot:** the newest release with a signed `release.json`. The pilot install follows it.
 - **Public:** the release GitHub marks as latest. Every other install follows it.
 
-The Promote workflow runs daily. Once the pilot's release has carried its signed files for 3 days and is still a pre-release, it checks the signature on `release.json` and that its commit is on `main`, and makes the release a full release and the latest one. Only the pilot's newest release goes public (owner, 10 December 2026): when a release's files are attached, the Release workflow marks every older pre-release with a `superseded.json` file, and a marked release never goes public. So releases less than 3 days apart hold the public channel back. A re-run of the Release workflow attaches the files again and restarts the 3 days.
+The Promote workflow runs daily. Once the pilot's release has carried its signed files for 3 days and is still a pre-release, it checks the signature on `release.json`, that its commit is on `main` and that the Release workflow's run for it finished well, its test install included, and makes the release a full release and the latest one. Only the pilot's newest release goes public (owner, 10 December 2026): when a release's files are attached, the Release workflow marks every older pre-release with a `superseded.json` file, and a marked release never goes public. So releases less than 3 days apart hold the public channel back. A re-run of the Release workflow attaches the files again and restarts the 3 days.
 
 - **Pull a release** before it goes public: delete the release on GitHub (Releases, the release, Delete), then its tag with the release key (`git push release --delete v0.1.0`, and `git tag -d v0.1.0` locally). Both go, because anyone who can edit releases could otherwise publish the tag again. The release it replaced stays marked, so the public channel waits for the next release. The pilot may already run the pulled version, so release a fixed one with the next number.
 - **Rush a release,** such as an urgent security fix: once the Release workflow has finished, edit the release, untick "Set as a pre-release" and tick "Set as the latest release".
@@ -54,7 +54,7 @@ Keep GitHub's immutable releases setting off: the workflow attaches its files af
 - **Reproducible images.** Every pull request builds both images twice, on separate runners one after the other, and the "Reproducible images" check fails unless the digests agree. The builds use the committed files of HEAD, the BuildKit pinned in `.github/release/buildkit.Dockerfile`, timestamps from the commit (`SOURCE_DATE_EPOCH`) and no provenance attestation, which records when a build ran. A release publishes its first build's images only after checking them against its second build.
 - **Isolation.** The build jobs can only read the repository, and the browser app's build runs without network. Two jobs may write, and only for a published release: one makes the release a pre-release, and `Sign and publish` pushes packages, signs through Sigstore, attaches files and marks the pre-releases the release replaces. Neither builds anything or runs a dependency's code. No job holds a long-lived secret: the registry and GitHub accept the workflow's own short-lived token, and Sigstore its OIDC token.
 - **Signatures.** cosign signs each image by digest and `release.json` without stored keys. Each signature's certificate names the workflow file, the repository, the tag and the commit it ran for, and Sigstore's public transparency log records it.
-- **Installable.** Every release is installed from its own kit by its own Release run: the installer is downloaded from the release, run as an operator would run it on Ubuntu 24.04, run a second time over itself, and removed with the uninstaller, first keeping the data and then deleting it. The runner has Docker already, so installing Docker from Ubuntu's packages is the one step this does not cover.
+- **Installable.** Every release is installed by its own Release run: the installer is downloaded from the repository at the release's tag, as the guide tells operators to, compared byte for byte with the file of the commit the run was started for, run on Ubuntu 24.04, run a second time over itself from the copy the install left, and removed with the uninstaller, first keeping the data and then deleting it. The runner has Docker already, so installing Docker from Ubuntu's packages is the one step this does not cover. Before a release exists, every pull request rehearses the same steps, apart from the signature checks, with images built from its commit (`deploy/rehearsal.py`, in the Bundle workflow).
 - **Limits.** A compromised dependency would run the same way in both builds, so their digests would still agree: pins, hashes and the 7-day delay are the defence there. Both builds also share GitHub's runners and the pinned BuildKit; a rebuild on another machine (below) is the check against those. The registry's version tags, such as `:0.1.0`, can be moved by any workflow in this repository that asks to write packages, so installs and checks always pull by the digests in `release.json`.
 
 ## Check a release
@@ -103,8 +103,8 @@ What the installer (`deploy/install.py`) does today, in steps 1 to 4, and what P
 
 1. Find the candidate: for the pilot, the highest version whose signed files verify; for the public channel, GitHub's latest release (`GET /repos/asanderson/LibreEkklesia/releases/latest`), verified the same way. P0-14 decides whether the public channel also requires `release.json`'s time in the transparency log to be 3 days old.
 2. Check `release.json`'s signature with every option in the check above: workflow, issuer, trigger, repository, the release's tag as ref, and `release.json`'s own commit. Check that `release.json` names that tag and its version.
-3. Refuse a version that isn't newer than the installed one. Only the updater's own rollback goes back.
-4. Pull each image by the digest in `release.json`, and check its signature with the same options before using it. Check the kit's files against their hashes in `release.json` before using them.
+3. Refuse a version older than the installed one. The same version may be installed again, which is how a setting such as the site's address is changed. Only the updater's own rollback goes back.
+4. Check the kit's files against their hashes in `release.json`, and each image's signature with the same options, before using any of them. Nothing on the server changes until every check has passed. Then pull each image by the digest in `release.json`.
 5. Tell the admin when no newer verified release has appeared for weeks: a deleted or altered release must not stop security updates without anyone noticing.
 
 ## One-time setup (owner)
@@ -121,7 +121,7 @@ What the installer (`deploy/install.py`) does today, in steps 1 to 4, and what P
 
    and, in your clone, `git remote add release libreekklesia-release:asanderson/LibreEkklesia.git`. Keep it the repository's only deploy key with write access, since the ruleset lets every such key through, and don't add it to an SSH agent, which on Windows keeps keys across restarts. A key on a hardware security key (`ssh-keygen -t ed25519-sk`, a touch per push) is stronger, if GitHub accepts it as a deploy key.
 2. **Tag ruleset.** In the repository's settings, Rules, Rulesets, add a tag ruleset named "Release tags": enforcement Active, target tags matching `v*`, rules "Restrict creations", "Restrict updates" and "Restrict deletions", and "Deploy keys" as the only entry in the bypass list. Then try to publish a release with a new tag from GitHub's form: it must be refused. Also check that `git ls-remote --tags origin 'v*'` prints nothing: a `v` tag made before the ruleset could still get a release.
-3. **Required check.** Add "Reproducible images" to the `main` ruleset's required checks.
+3. **Required checks.** Add "Reproducible images" and "Installer rehearsal" to the `main` ruleset's required checks.
 4. **Scheduled runs.** GitHub turns off scheduled workflows in a repository without activity for 60 days. If the Promote workflow is off, turn it back on in the Actions tab.
 
 ## Maintaining the pipeline

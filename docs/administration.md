@@ -21,13 +21,15 @@ Commands in this guide are run on the server. The blocks marked "checked" are ru
 | Docker volume `libreekklesia_site` | The generated public site. Empty in 0.1. |
 | Docker volumes `libreekklesia_caddy-data` and `libreekklesia_caddy-config` | The web server's certificates and keys. |
 
-The three containers:
+The three containers, by the names their commands use:
 
-| Container | What it does |
+| Name | What it does |
 |---|---|
 | `caddy` | The web server. The only one that listens on the network: ports 80 and 443. It gets and renews the HTTPS certificate on its own. |
 | `web` | The application (Django under Gunicorn). Only `caddy` can reach it. |
 | `worker` | Runs background jobs. Exactly one may run. |
+
+`docker compose` commands take these names, as in `logs caddy`. Docker's own lists, such as `docker ps`, show them in full: `libreekklesia-caddy-1`, `libreekklesia-web-1` and `libreekklesia-worker-1`.
 
 Docker starts the containers again after a restart of the server, and after a crash. A container that you stopped yourself stays stopped until you start it.
 
@@ -66,7 +68,12 @@ The logs stay on the server and are kept small: Docker keeps the last 30 MB for 
 
 **Ubuntu.** The installer turned on Ubuntu's automatic security updates. If you chose automatic restarts, the server restarts at the time you gave when an update needs it, and the site is away briefly. Without them, restart the server yourself now and then (`sudo reboot`), or kernel updates never take effect. To change the choice, run the installer again with `--auto-reboot`, `--no-auto-reboot` or `--reboot-time`, as under [Change the site's address](#change-the-sites-address).
 
-**Docker.** It comes from Ubuntu's own packages, so Ubuntu's automatic updates cover it. When Docker itself is updated, the containers restart.
+**Docker.** It comes from Ubuntu's own packages. Ubuntu publishes security fixes for Docker itself (`docker.io`) where the automatic updates pick them up; when Docker is updated, the containers restart. Docker Compose (`docker-compose-v2`) and other packages get their ordinary updates only when you ask for them, so do that now and then:
+
+```bash
+sudo apt-get update
+sudo apt-get upgrade
+```
 
 ## Back up and restore by hand
 
@@ -78,35 +85,41 @@ Back up. Checked:
 ```bash
 cd /opt/libreekklesia
 sudo docker compose stop
+sudo install --mode 600 /dev/null "$HOME/libreekklesia-backup.tar.gz"
 sudo tar --create --gzip --numeric-owner --file "$HOME/libreekklesia-backup.tar.gz" --directory /var/lib/docker/volumes libreekklesia_data libreekklesia_media libreekklesia_site libreekklesia_caddy-data libreekklesia_caddy-config
 sudo docker compose start
 ```
 
-Also keep a copy of `/opt/libreekklesia/.env`. Move both files off the server, and treat them as secrets: the backup is not encrypted, and it holds the database and the certificate keys.
+The `install` line makes the backup file first, readable by root only: the backup is not encrypted, and it holds the database and the certificate keys. Also keep a copy of `/opt/libreekklesia/.env`. Move both files off the server, encrypt them before they go anywhere you do not control, and delete the server's copy of the backup once it is safe elsewhere.
 
-Restore, on the same server or on a new one where the same release is installed. Checked:
+Restore, on the same server or on a new one where the same release is installed. **It replaces everything the site holds** with what the backup held: whatever was added after the backup is gone. Checked:
 
 <!-- commands: restore -->
 ```bash
 cd /opt/libreekklesia
 sudo docker compose stop
-sudo rm --force /var/lib/docker/volumes/libreekklesia_data/_data/libreekklesia.sqlite3-wal /var/lib/docker/volumes/libreekklesia_data/_data/libreekklesia.sqlite3-shm
-sudo tar --extract --gzip --numeric-owner --file "$HOME/libreekklesia-backup.tar.gz" --directory /var/lib/docker/volumes
+for volume in libreekklesia_data libreekklesia_media libreekklesia_site libreekklesia_caddy-data libreekklesia_caddy-config; do sudo find "/var/lib/docker/volumes/$volume/_data" -mindepth 1 -delete; done
+sudo tar --extract --gzip --numeric-owner --file "$HOME/libreekklesia-backup.tar.gz" --directory /var/lib/docker/volumes libreekklesia_data libreekklesia_media libreekklesia_site libreekklesia_caddy-data libreekklesia_caddy-config
 sudo docker compose start
 ```
 
-The `rm` line removes two helper files of the database that is being replaced. Left behind, they would belong to the wrong database.
+The `for` line empties the five volumes first. Without it the backup would be laid over what is there, and files newer than the backup would stay: pages that the restored database no longer knows, or helper files of the database that is being replaced. The `tar` line takes only those five volumes out of the backup, whatever else the file may hold.
 
-For a new server: put the saved `.env` in `/opt/libreekklesia/` before you run the installer, so that it keeps the old secret key and address. Then restore as above.
+For a new server: put the saved `.env` in place before you run the installer, so that it keeps the old secret key and address. Then restore as above.
 
-The containers must be stopped while the copy is made. The database runs in a mode (write-ahead logging) in which a copy taken from a running site can be incomplete.
+```bash
+sudo install --directory --mode 755 /opt/libreekklesia
+sudo install --mode 600 .env /opt/libreekklesia/.env
+```
+
+The containers must be stopped while the copy is made. The database runs in a mode (write-ahead logging) in which a copy taken from a running site can be incomplete; with everything stopped, a plain copy of the volume is whole.
 
 ## Change the site's address
 
 Point the new host name to the server, then run the installer again with the new name. It keeps the installed version and all data:
 
 ```bash
-sudo python3 /opt/libreekklesia/install.py --yes --version 0.1.0 --host new.example.org
+sudo python3 -I /opt/libreekklesia/install.py --yes --version 0.1.0 --host new.example.org
 ```
 
 Give the version that is installed, so that nothing else changes; `release.json` in `/opt/libreekklesia` names it. The same command with another option in place of `--host` changes that setting.
@@ -131,8 +144,8 @@ The web server gets a certificate for the site's address from a public certifica
 | The browser cannot connect | Is the server up? `sudo docker compose ps` in `/opt/libreekklesia`. Are ports 80 and 443 open in the cloud provider's firewall? |
 | A certificate warning | Does the host name point to this server? `sudo docker compose logs caddy` shows why a certificate was refused. |
 | `web` is not "healthy" | `sudo docker compose logs web`. The application refuses to start when its settings in `.env` are missing or wrong. |
-| "Another task worker holds …" in the worker's log | Two workers were started. Run `sudo docker compose up --detach --no-build --remove-orphans` to return to one of each container. |
-| The disk is full | `df -h`. Old images take space: `sudo docker image prune`. |
+| "Another task worker holds …" in the worker's log | Two workers were started. Run `sudo docker compose up --detach --no-build --pull never --remove-orphans` to return to one of each container. |
+| The disk is full | `df -h`. Earlier releases' images take space: `sudo docker image prune --all` removes every image that no container uses, after asking. |
 
 When you ask for help or report a bug, include the version from `/opt/libreekklesia/release.json` and the output of the checked commands under [Everyday commands](#everyday-commands). Leave out `.env`.
 
