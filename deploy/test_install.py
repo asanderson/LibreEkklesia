@@ -715,15 +715,17 @@ class RealHostTest(unittest.TestCase):
         self.assertFalse(self.target.exists())
 
     @contextlib.contextmanager
-    def web_server(self, status: int, location: str | None) -> Iterator[None]:
+    def web_server(self, status: int, location: str | None) -> Iterator[list[str]]:
         """A web server on this machine that answers every request the same way, with the
-        installer's probe pointed at its port."""
+        installer's probe pointed at its port. Gives the Host header of each request it got."""
+        hosts: list[str] = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
+                hosts.append(self.headers.get("Host", ""))
                 self.send_response(status)
                 if location:
-                    self.send_header("Location", location.replace("HOST", self.headers["Host"]))
+                    self.send_header("Location", location)
                 self.end_headers()
 
             def log_message(self, format: str, *args: object) -> None:
@@ -734,7 +736,7 @@ class RealHostTest(unittest.TestCase):
         thread.start()
         try:
             with mock.patch.object(install, "HTTP_PORT", server.server_address[1]):
-                yield
+                yield hosts
         finally:
             server.shutdown()
             server.server_close()
@@ -742,14 +744,18 @@ class RealHostTest(unittest.TestCase):
 
     def test_the_port_80_probe_wants_a_redirect_to_https(self) -> None:
         for status, location, expected in (
-            (308, "https://HOST/", True),
-            (301, "https://HOST/", True),
-            (302, "http://HOST/elsewhere", False),
+            (308, "https://church.example.org/", True),
+            (301, "https://church.example.org/", True),
+            (302, "http://church.example.org/elsewhere", False),
             (200, None, False),
             (404, None, False),
         ):
-            with self.subTest(status=status, location=location), self.web_server(status, location):
+            with (
+                self.subTest(status=status, location=location),
+                self.web_server(status, location) as hosts,
+            ):
                 self.assertIs(self.host.redirects_to_https("church.example.org"), expected)
+                self.assertEqual(hosts, ["church.example.org"])
 
     def test_the_port_80_probe_is_false_when_nothing_listens(self) -> None:
         with mock.patch.object(install, "HTTP_PORT", 1):
