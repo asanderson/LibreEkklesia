@@ -463,6 +463,19 @@ class ChecksTest(InstallTestCase):
         self.assertEqual(cosign.read_bytes(), COSIGN)
         self.assertEqual(stat.filemode(cosign.stat().st_mode), "-rwx------")
 
+    def test_an_earlier_cosign_that_is_too_large_is_not_copied_to_its_end(self) -> None:
+        self.install(self.host(), "--yes", "--version", "0.1.0")
+        cosign = self.host().folder / "bin" / "cosign"
+        target = cosign.with_name("copied")
+        self.assertEqual(install.copy(cosign, target, len(COSIGN)), sha(COSIGN))
+        self.assertIsNone(install.copy(cosign, target, len(COSIGN) - 1))
+        self.assertEqual(target.read_bytes(), b"")
+        target.unlink()
+        with mock.patch.object(install, "COSIGN_FILE", len(COSIGN) - 1):
+            host = self.host()
+            self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 0, host.output)
+        self.assertIn(install.COSIGN_URL, host.limits, "downloaded instead")
+
     def test_an_earlier_cosign_with_another_hash_is_replaced_by_a_download(self) -> None:
         self.install(self.host(), "--yes", "--version", "0.1.0")
         cosign = self.host().folder / "bin" / "cosign"
@@ -487,6 +500,29 @@ class ChecksTest(InstallTestCase):
         host = self.host(failing=["verify-blob"])
         self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
         self.assertNotIn("The install is unfinished", host.output)
+        self.assertEqual((host.folder / "uninstall.py").read_text(), "# somebody else's")
+        # Once the checks have passed, the script the operator is sent to is the checked one.
+        host = self.host(failing=["docker pull"])
+        self.assertEqual(self.install(host, "--yes", "--version", "0.1.0"), 1)
+        self.assertIn("take off what it did so far", host.said[-1])
+        self.assertEqual((host.folder / "uninstall.py").read_bytes(), KIT["uninstall.py"])
+
+    def test_a_running_install_keeps_its_own_uninstaller_until_the_new_release_has_started(
+        self,
+    ) -> None:
+        self.install(self.host(), "--yes", "--version", "0.1.0")
+        newer = {**release("0.2.0")}
+        newer[f"{DOWNLOADS}/v0.2.0/uninstall.py"] = b"# the newer uninstaller\n"
+        files = {**KIT, "uninstall.py": b"# the newer uninstaller\n"}
+        newer[f"{DOWNLOADS}/v0.2.0/release.json"] = json.dumps(
+            manifest("0.2.0", files={name: sha(data) for name, data in files.items()})
+        ).encode()
+        host = self.host(pages=newer, failing=["docker pull"])
+        self.assertEqual(self.install(host, "--yes", "--version", "0.2.0"), 1)
+        self.assertEqual((host.folder / "uninstall.py").read_bytes(), KIT["uninstall.py"])
+        host = self.host(pages=newer)
+        self.assertEqual(self.install(host, "--yes", "--version", "0.2.0"), 0, host.output)
+        self.assertEqual((host.folder / "uninstall.py").read_bytes(), b"# the newer uninstaller\n")
 
     def test_stopping_during_the_checks_leaves_a_first_install_without_a_trace(self) -> None:
         host = self.host()

@@ -658,12 +658,17 @@ def prepare_server(host: Host, plan: Plan) -> None:
     put(apt_conf(plan).encode(), path, FOR_ALL_TO_READ)
 
 
-def copy(source: pathlib.Path, destination: pathlib.Path) -> str:
+def copy(source: pathlib.Path, destination: pathlib.Path, limit: int) -> str | None:
     """Copy source into destination, made as a new file for root alone; return the sha256 hash
-    of what was written."""
+    of what was written. A source larger than limit bytes is not copied to its end, and there
+    is no hash for it."""
     digest = hashlib.sha256()
+    size = 0
     with source.open("rb") as data, open(new_file(destination), "wb") as file:
         while chunk := data.read(1024 * 1024):
+            size += len(chunk)
+            if size > limit:
+                return None
             digest.update(chunk)
             file.write(chunk)
     return f"sha256:{digest.hexdigest()}"
@@ -677,7 +682,7 @@ def install_cosign(host: Host) -> pathlib.Path:
     target = host.path(INSTALL_DIR) / "bin" / "cosign"
     make_folder(target.parent)
     partial = target.with_name("cosign.partial")
-    if not target.is_file() or copy(target, partial) != pinned:
+    if not target.is_file() or copy(target, partial, COSIGN_FILE) != pinned:
         found = host.download(COSIGN_URL, partial, limit=COSIGN_FILE)
         if found != pinned:
             partial.unlink()
@@ -911,12 +916,14 @@ def compose(host: Host, *arguments: str) -> list[str]:
 
 
 def place_uninstaller(host: Host, staged: pathlib.Path) -> None:
-    """Put the checked uninstaller in the install folder, unless one is there. It goes in before
-    anything else on the server changes, so that an install that fails at a later step can be
-    taken off again."""
-    target = host.path(INSTALL_DIR) / UNINSTALLER
-    if not target.exists():
-        put((staged / UNINSTALLER).read_bytes(), target)
+    """Put the checked uninstaller in the install folder before anything else on the server
+    changes, so that an install that fails at a later step can be taken off again. Where a
+    release is on record, its own uninstaller is there and stays until the new release has
+    started. Where none is, whatever is there by that name is replaced: it is the script the
+    operator is sent to after a fault, so it has to be the checked one."""
+    folder = host.path(INSTALL_DIR)
+    if not (folder / MANIFEST).is_file():
+        put((staged / UNINSTALLER).read_bytes(), folder / UNINSTALLER)
 
 
 def pull(host: Host, manifest: Mapping[str, Any]) -> None:
