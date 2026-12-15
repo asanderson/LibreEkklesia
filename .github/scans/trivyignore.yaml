@@ -69,3 +69,15 @@ vulnerabilities:
       - pkg:golang/golang.org/x/net
     statement: x/net/html in Caddy's binary, unused by this Caddyfile; waits for a Caddy release with x/net 0.62.0
     expired_at: 2026-12-31
+  # klauspost/compress 1.20.1 in Caddy's binary. The advisory is a crash when a program
+  # decompresses a crafted zstd frame. Caddy 2.11.9's own code only builds a zstd encoder, for the
+  # encode directive, and this Caddyfile sets up nothing else that could decode zstd: no file log
+  # and no ACME server. The fix, compress 1.20.2, isn't in a Caddy release yet: 2.11.9 is the
+  # newest.
+  - id: CVE-2026-116591
+    paths:
+      - usr/bin/caddy
+    purls:
+      - pkg:golang/github.com/klauspost/compress
+    statement: zstd decoding in Caddy's binary, unreached by this Caddyfile, which only compresses; waits for a Caddy release with compress 1.20.2
+    expired_at: 2026-12-31
