@@ -1,6 +1,7 @@
 # Builds both images, runs the backend tests inside the web image, starts the bundle with
 # Docker Compose and checks it from the outside (deploy/smoke_test.py). Task P0-09. Then runs the
-# administration guide's commands against it (P0-15).
+# administration guide's commands against it (P0-15). A second job rehearses an install and both
+# ways of uninstalling on its own runner, with the installer's and the uninstaller's real steps.
 name: Bundle
 
 on:
@@ -47,20 +48,35 @@ jobs:
 
       # The blocks marked "checked" in docs/administration.md, run word for word against this
       # bundle (tools/doc_commands.py). An install lives in /opt/libreekklesia, so that name
-      # points here. A marker file shows that the restore brings back what the backup held,
-      # after every volume has been deleted in between.
-      - name: Run the administration guide's commands, with a backup and a restore
+      # points here. Two marker files show what a restore does: what the backup held comes
+      # back after every volume has been deleted, and what was written after the backup is gone
+      # again, in every volume.
+      - name: Run the administration guide's commands, with a backup and two restores
         run: |
+          # Without this, a block that cannot be read would run nothing and pass.
+          set -o pipefail
           guide() { python3 tools/doc_commands.py docs/administration.md "$1" | bash -euxo pipefail; }
           sudo ln -s "$GITHUB_WORKSPACE" /opt/libreekklesia
           guide status
           docker compose exec -T web sh -c 'echo kept > /data/media/marker.txt'
           guide backup
+          backup="$HOME/libreekklesia-backup.tar.gz"
+          test "$(sudo stat --format '%a %U' "$backup")" = "600 root"
           docker compose down --volumes
           docker compose up --detach --wait
           guide restore
           docker compose up --detach --wait
           test "$(docker compose exec -T web cat /data/media/marker.txt)" = kept
+          docker compose exec -T web sh -c 'echo later > /data/media/later.txt && echo later > /data/site/later.html && echo later > /data/later.txt'
+          guide restore
+          docker compose up --detach --wait
+          test "$(docker compose exec -T web cat /data/media/marker.txt)" = kept
+          for file in /data/media/later.txt /data/site/later.html /data/later.txt; do
+            if docker compose exec -T web test -e "$file"; then
+              echo "::error::$file was written after the backup and survived the restore."
+              exit 1
+            fi
+          done
           guide status
           python3 deploy/smoke_test.py
 
@@ -71,3 +87,58 @@ jobs:
       - name: Stop the bundle
         if: always()
         run: docker compose down --volumes
+
+  # The first real run of the installer would otherwise be the release itself. Here its steps
+  # after the signature checks run on a fresh runner, which is the supported system, Ubuntu
+  # 24.04, with the images built from this commit (deploy/rehearsal.py). Then the uninstaller
+  # runs as an operator would run it, keeping the data first and deleting it after.
+  rehearsal:
+    name: Installer rehearsal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      FOLDER: /opt/libreekklesia
+      PROJECT: label=com.docker.compose.project=libreekklesia
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the images
+        run: |
+          {
+            echo "LIBREEKKLESIA_HOST=localhost"
+            echo "DJANGO_SECRET_KEY=$(python3 -c 'import secrets; print(secrets.token_urlsafe(50))')"
+          } > .env
+          docker compose build
+          rm .env
+
+      - name: Install with the installer's own steps, twice
+        run: sudo python3 -I deploy/rehearsal.py --throwaway-machine
+
+      - name: Check that the site answers
+        run: |
+          curl --silent --show-error --fail --insecure --retry 15 --retry-delay 2 \
+            --retry-all-errors https://localhost/api/health
+          curl --silent --show-error --fail --insecure --output /dev/null https://localhost/app/
+          sudo docker compose --project-directory "$FOLDER" ps
+
+      - name: Show the logs
+        if: failure()
+        run: sudo docker compose --project-directory "$FOLDER" logs --no-color
+
+      - name: Uninstall and keep the data
+        run: |
+          sudo python3 -I "$FOLDER/uninstall.py" --yes
+          test -z "$(sudo docker ps --all --quiet --filter "$PROJECT")"
+          test -n "$(sudo docker volume ls --quiet --filter "$PROJECT")"
+          test ! -e /etc/apt/apt.conf.d/52libreekklesia
+          test "$(sudo ls -A "$FOLDER" | LC_ALL=C sort | tr '\n' ' ')" = \
+            ".env release.json release.json.sigstore.json uninstall.py "
+
+      - name: Delete the data with the script that stayed
+        run: |
+          sudo python3 -I "$FOLDER/uninstall.py" --yes --delete-data
+          test -z "$(sudo docker volume ls --quiet --filter "$PROJECT")"
+          test ! -e "$FOLDER"
