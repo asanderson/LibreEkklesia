@@ -4,7 +4,7 @@
 # Releases build it with tools/release_images.py, and two builds of one commit must give the same
 # image (docs/releasing.md): nothing here may depend on when or where it is built.
 
-FROM node:22.23.5-trixie-slim@sha256:f0960f8dc047f358e3fb428f36ccba21732194fa5f0cac849f401e63e62fb9e6 AS app
+FROM node:22.24.0-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1 AS app
 # Corepack installs the pnpm release that frontend/package.json names, and checks its hash.
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable
