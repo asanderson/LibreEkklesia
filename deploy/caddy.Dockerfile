@@ -29,18 +29,22 @@ RUN --network=none pnpm run build
 FROM golang:1.27.5-trixie@sha256:7431b4b97b9492df0caa432bb1ea7f2c82c7018d2f7a19ae682695d521b74ac2 AS caddy
 ENV CGO_ENABLED=0 \
     GOTOOLCHAIN=local \
-    GOFLAGS=-mod=readonly
+    GOFLAGS=-mod=readonly \
+    GOPROXY=https://proxy.golang.org
 WORKDIR /src/caddy
 COPY deploy/caddy/go.mod deploy/caddy/go.sum deploy/caddy/main.go ./
-RUN go mod download
+# Only Go's module proxy, never a version control host, and go.sum must already name every
+# module: the download may not add a hash of its own.
+RUN cp go.sum /tmp/go.sum && go mod download && cmp go.sum /tmp/go.sum
 # Compiling runs no code from the modules, and it needs no network either.
 RUN --network=none GOPROXY=off \
     go build -trimpath -tags nobadger,nomysql,nopgx -ldflags '-s -w' -o /out/caddy .
 
 # Everything the web server runs with, laid out for an image that holds nothing else: no shell,
-# no package manager and no libraries, so no package in it can carry an advisory. The root
-# certificates, which Caddy needs to reach Let's Encrypt, and the MIME types come from Debian, in
-# the Go image.
+# no package manager and no libraries, so no operating-system package is left to carry an
+# advisory; the scan still reads Caddy's modules and Go's standard library in the binary. The
+# root certificates, which Caddy needs to reach Let's Encrypt, and the MIME types come from
+# Debian, in the Go image, with their copyright files.
 FROM caddy AS rootfs
 COPY deploy/Caddyfile /rootfs/etc/caddy/Caddyfile
 COPY --from=app /src/frontend/dist /rootfs/srv/app
@@ -48,10 +52,13 @@ COPY --from=app /src/frontend/dist /rootfs/srv/app
 # its certificates take the ownership of /data and /config; /srv/site is the mount point for the
 # public site, which the web container writes and Caddy only reads.
 RUN mkdir -p /rootfs/usr/bin /rootfs/etc/ssl/certs /rootfs/data/caddy /rootfs/config/caddy \
-        /rootfs/srv/site /rootfs/tmp \
+        /rootfs/srv/site /rootfs/tmp /rootfs/usr/share/doc/ca-certificates \
+        /rootfs/usr/share/doc/media-types \
     && cp /out/caddy /rootfs/usr/bin/caddy \
     && cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt \
     && cp /etc/mime.types /rootfs/etc/mime.types \
+    && cp /usr/share/doc/ca-certificates/copyright /rootfs/usr/share/doc/ca-certificates/ \
+    && cp /usr/share/doc/media-types/copyright /rootfs/usr/share/doc/media-types/ \
     && printf 'root:x:0:0:root:/root:/sbin/nologin\ncaddy:x:10002:10002::/home/caddy:/sbin/nologin\n' \
         > /rootfs/etc/passwd \
     && printf 'root:x:0:\ncaddy:x:10002:\n' > /rootfs/etc/group \
@@ -59,8 +66,9 @@ RUN mkdir -p /rootfs/usr/bin /rootfs/etc/ssl/certs /rootfs/data/caddy /rootfs/co
     && chmod 0700 /rootfs/data/caddy /rootfs/config/caddy \
     && chmod 1777 /rootfs/tmp
 # Validating provisions Caddy's local certificate authority, so it runs here, against throwaway
-# storage: only /rootfs goes into the image.
-RUN LIBREEKKLESIA_HOST=localhost XDG_DATA_HOME=/tmp/caddy-validate XDG_CONFIG_HOME=/tmp/caddy-validate \
+# storage: only /rootfs goes into the image. It runs all of Caddy's modules, and needs no network.
+RUN --network=none \
+    LIBREEKKLESIA_HOST=localhost XDG_DATA_HOME=/tmp/caddy-validate XDG_CONFIG_HOME=/tmp/caddy-validate \
     /rootfs/usr/bin/caddy validate --config /rootfs/etc/caddy/Caddyfile --adapter caddyfile
 
 FROM scratch

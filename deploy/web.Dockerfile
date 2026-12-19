@@ -8,8 +8,12 @@ FROM python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfe
 # Debian publishes security fixes before the Python image is rebuilt with them, and every HIGH or
 # CRITICAL advisory with a fix is fixed (owner, 19 December 2026). So the base takes every update
 # that Debian's snapshot archive held at one fixed time: every build, now or later, installs the
-# same packages. Move the time forward to take later fixes. The logs and caches that would record
-# when the build ran go, and the base image's own package sources come back.
+# same packages. The hashes of the snapshot's three InRelease files, which sign every package
+# list, pin what it answers; a failed download stops the build instead of skipping updates. To
+# take later fixes, move the time forward and put in the new hashes (docs/releasing.md). The
+# accounts must come out unchanged, since a new one would record the day of the build; the logs
+# and caches that record when the build ran go, and the base image's own package sources come
+# back.
 RUN set -eux; \
     snapshot=20261219T000000Z; \
     sources=/etc/apt/sources.list.d/debian.sources; \
@@ -19,15 +23,21 @@ RUN set -eux; \
         -e "s|^URIs: http://deb.debian.org/debian\$|URIs: https://snapshot.debian.org/archive/debian/$snapshot|" \
         "$sources"; \
     test "$(grep -c '^URIs: https://snapshot.debian.org/archive/' "$sources")" -eq 2; \
-    if grep -q 'deb\.debian\.org' "$sources"; then echo "$sources still names the live archive" >&2; exit 1; fi; \
-    apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Languages=none -o Acquire::Retries=5 update; \
+    if grep -rqs 'deb\.debian\.org' /etc/apt/sources.list /etc/apt/sources.list.d; then \
+        echo "the package sources still name the live archive" >&2; exit 1; \
+    fi; \
+    sha256sum /etc/passwd /etc/group /etc/shadow /etc/gshadow > /tmp/accounts.sha256; \
+    apt-get --error-on=any -o Acquire::Check-Valid-Until=false -o Acquire::Languages=none \
+        -o Acquire::Retries=5 update; \
+    (cd /var/lib/apt/lists && sha256sum ./*_InRelease); \
     DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 \
         -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
         upgrade --yes --no-install-recommends --with-new-pkgs; \
+    sha256sum --check --strict /tmp/accounts.sha256; \
     mv /tmp/debian.sources "$sources"; \
     apt-get dist-clean; \
     rm -rf /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache \
-        /var/cache/debconf/*-old /var/lib/dpkg/*-old
+        /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/accounts.sha256
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 WORKDIR /app
