@@ -9,8 +9,8 @@
   and development.
 - Images: every FROM line in deploy/*.Dockerfile, .github/scans/scanners.Dockerfile and
   .github/release/*.Dockerfile names a tag and a sha256 digest, apart from a build stage named
-  earlier, so neither the deploy images, the CI scanners nor the release's BuildKit can change
-  under a tag.
+  earlier and scratch, the empty image, so neither the deploy images, the CI scanners nor the
+  release's BuildKit can change under a tag.
 
 - cosign: the installer (deploy/install.py) downloads the same release, with the same hash, as
   the workflows do (.github/actions/cosign/action.yml).
@@ -113,7 +113,9 @@ def digest_problem(dockerfiles: dict[str, str]) -> str | None:
                     return f"Images: {name} has a FROM line to keep on one line: {line.strip()}"
                 continue
             image, stage = match.group(1), match.group(2)
-            if image.lower() not in stages and DIGEST_PIN.fullmatch(image) is None:
+            # scratch is the empty image, built into Docker: there is nothing to pin.
+            known = stages | {"scratch"}
+            if image.lower() not in known and DIGEST_PIN.fullmatch(image) is None:
                 return f"Images: {name} uses {image}, which lacks a tag and a sha256 digest."
             if stage:
                 stages.add(stage.lower())
