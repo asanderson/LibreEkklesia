@@ -7,6 +7,7 @@ LIBREEKKLESIA_HOST=localhost. Uses only the standard library. Exits 1 when a che
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import pathlib
@@ -14,6 +15,7 @@ import secrets
 import ssl
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -35,6 +37,36 @@ def compose(*args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["docker", "compose", *args], capture_output=True, text=True, timeout=timeout, check=False
     )
+
+
+def docker(*args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["docker", *args], capture_output=True, text=True, timeout=timeout, check=False
+    )
+
+
+def image_entries(image: str) -> dict[str, tarfile.TarInfo] | None:
+    """Every file and folder of an image, by path without a leading slash, or None if unreadable.
+
+    The Caddy image holds no shell or tools to list its files with, so a container is created
+    from it, never started, and its file system read as an archive, owners and modes included.
+    """
+    created = docker("create", image)
+    if created.returncode != 0:
+        return None
+    container = created.stdout.strip()
+    try:
+        exported = subprocess.run(
+            ["docker", "export", container], capture_output=True, timeout=120, check=False
+        )
+    finally:
+        docker("rm", container)
+    if exported.returncode != 0:
+        return None
+    with tarfile.open(fileobj=io.BytesIO(exported.stdout)) as archive:
+        return {
+            member.name.removeprefix("./").rstrip("/"): member for member in archive.getmembers()
+        }
 
 
 def fetch(
@@ -98,6 +130,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as folder:
         context = local_authority(pathlib.Path(folder))
         wait_for_health(context)
+        caddy_container = compose("ps", "--quiet", "caddy").stdout.strip()
 
         # Django behind Caddy.
         response, body = fetch("/api/health", context=context)
@@ -190,9 +223,15 @@ def main() -> None:
         check(static_headers_ok(response), "the public site carries the security headers")
         response, _ = fetch("/favicon.ico", context=context)
         check(response.status == 204, "/favicon.ico answers with no content until the site has one")
-        touch = compose("exec", "-T", "caddy", "touch", "/srv/site/probe")
+        # The Caddy image has no tools to try a write with, so Docker's record of the mount answers.
+        mounts = docker("inspect", "--format", "{{json .Mounts}}", caddy_container)
+        site = [
+            mount
+            for mount in (json.loads(mounts.stdout) if mounts.returncode == 0 else [])
+            if mount.get("Destination") == "/srv/site"
+        ]
         check(
-            touch.returncode != 0 and "Read-only file system" in touch.stderr,
+            len(site) == 1 and site[0].get("RW") is False,
             "Caddy mounts the public site volume read-only",
         )
 
@@ -210,8 +249,13 @@ def main() -> None:
     )
     user = compose("exec", "-T", "web", "id", "-u")
     check(user.stdout.strip() == "10001", "the web container runs as a non-root user")
-    caddy_user = compose("exec", "-T", "caddy", "id", "-u")
-    check(caddy_user.stdout.strip() == "10002", "Caddy runs as a non-root user")
+    # Docker's record of the container's user: the image has no id, and docker top would show the
+    # user as the host sees it, which differs under rootless Docker.
+    caddy_user = docker("inspect", "--format", "{{.Config.User}}", caddy_container)
+    check(
+        caddy_user.returncode == 0 and caddy_user.stdout.strip() == "10002:10002",
+        f"Caddy runs as a non-root user ({caddy_user.stdout.strip()})",
+    )
     adapted = compose("exec", "-T", "caddy", "caddy", "adapt", "--config", "/etc/caddy/Caddyfile")
     limits: dict[str, list[int]] = {"max_size": [], "request_buffers": []}
 
@@ -233,28 +277,32 @@ def main() -> None:
         and limits["request_buffers"][0] > limits["max_size"][0],
         f"Caddy holds a whole API request body before Gunicorn sees any of it {limits}",
     )
-    baked = subprocess.run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--entrypoint",
-            "find",
-            "libreekklesia-caddy:dev",
-            "/data",
-            "/config",
-            "/tmp",
-            "-type",
-            "f",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
+    entries = image_entries("libreekklesia-caddy:dev")
+    baked = [
+        name
+        for name, entry in (entries or {}).items()
+        if entry.isfile() and name.split("/")[0] in ("data", "config", "tmp")
+    ]
     check(
-        baked.returncode == 0 and not baked.stdout.strip(),
-        "the Caddy image holds no certificates or keys",
+        entries is not None and not baked, f"the Caddy image holds no certificates or keys {baked}"
+    )
+    # New volumes take these owners and modes: Caddy's storage is its own, and /tmp is shared.
+    wanted = {
+        "data": (10002, 10002, 0o755),
+        "data/caddy": (10002, 10002, 0o700),
+        "config": (10002, 10002, 0o755),
+        "config/caddy": (10002, 10002, 0o700),
+        "tmp": (0, 0, 0o1777),
+    }
+    found = {
+        name: (entry.uid, entry.gid, entry.mode & 0o7777)
+        for name, entry in (entries or {}).items()
+        if name in wanted
+    }
+    check(
+        found == wanted,
+        "Caddy's folders in its image have the owners and modes it needs "
+        + ", ".join(f"{name} {uid}:{gid} {mode:o}" for name, (uid, gid, mode) in found.items()),
     )
     database = compose("exec", "-T", "web", "test", "-f", "/data/libreekklesia.sqlite3")
     check(database.returncode == 0, "the database file is on the data volume")

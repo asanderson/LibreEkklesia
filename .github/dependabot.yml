@@ -52,6 +52,18 @@ updates:
       - dependency-name: node
         update-types: ["version-update:semver-major"]
 
+  # The modules Caddy is built from (deploy/caddy/go.mod). Version updates cover direct
+  # requirements only, and Caddy is the one direct requirement: the other modules stay at the
+  # versions Caddy's release names, apart from those raised for a security fix
+  # (docs/stack-decisions.md, section 2). Security updates cover every module. The Go image that
+  # builds Caddy is in deploy/caddy.Dockerfile, under the docker entry above.
+  - package-ecosystem: gomod
+    directory: /deploy/caddy
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
   # The CI scanners' images (.github/scans/scanners.Dockerfile).
   - package-ecosystem: docker
     directory: /.github/scans

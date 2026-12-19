@@ -8,7 +8,7 @@ on:
   push:
     branches: [main]
   schedule:
-    # Weekly, so new advisories and expiring trivyignore.yaml entries show up without a change.
+    # Weekly, so new advisories show up without a change.
     - cron: "41 4 * * 1"
   workflow_dispatch:
 
@@ -220,18 +220,18 @@ jobs:
       - name: Check Trivy's image
         uses: ./.github/actions/trivy
 
-      # Fails on HIGH or CRITICAL advisories that have a fixed release, apart from the entries in
-      # trivyignore.yaml. Trivy reads the saved images, so it gets no access to Docker itself.
+      # Fails on every HIGH or CRITICAL advisory that has a fixed release: none is set aside, each
+      # one is fixed (owner, 19 December 2026). Trivy reads the saved images, so it gets no access
+      # to Docker itself.
       - name: Scan the web and Caddy images
         run: |
           status=0
           for name in web caddy; do
             docker run --rm --cap-drop ALL --security-opt no-new-privileges:true \
               --volume "$RUNNER_TEMP/$name.tar:/scan/image.tar:ro" \
-              --volume "$PWD/.github/scans/trivyignore.yaml:/scan/trivyignore.yaml:ro" \
               --volume trivy-cache:/root/.cache \
               "$TRIVY_IMAGE" image --input /scan/image.tar --scanners vuln \
-              --severity HIGH,CRITICAL --ignore-unfixed --ignorefile /scan/trivyignore.yaml \
+              --severity HIGH,CRITICAL --ignore-unfixed \
               --exit-code 1 --no-progress --skip-version-check || status=1
           done
           exit "$status"

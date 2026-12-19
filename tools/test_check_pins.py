@@ -75,6 +75,10 @@ class DigestTest(unittest.TestCase):
         problem = check_pins.digest_problem({"a.Dockerfile": f"FROM caddy@{self.DIGEST}\n"})
         self.assertIn("lacks a tag and a sha256 digest", problem or "")
 
+    def test_the_empty_image_needs_no_pin(self) -> None:
+        text = f"FROM golang:1.27.5-trixie@{self.DIGEST} AS caddy\nFROM scratch\n"
+        self.assertIsNone(check_pins.digest_problem({"a.Dockerfile": text}))
+
     def test_a_stage_named_only_later_is_an_image(self) -> None:
         text = f"FROM build AS test\nFROM python:3.13.18-slim@{self.DIGEST} AS build\n"
         self.assertIn("uses build", check_pins.digest_problem({"a.Dockerfile": text}) or "")

@@ -84,7 +84,7 @@ flowchart TB
 
 | Part | What it is | What it does |
 |---|---|---|
-| `caddy` | Caddy, with the built browser app inside its image | Terminates HTTPS and renews the certificate. Serves the public site and the browser app as files. Forwards only `/api/` to Django, after reading the whole request (1 MB at most). The only container with open ports. |
+| `caddy` | Caddy, built by the project from Caddy's source, with the built browser app inside its image | Terminates HTTPS and renews the certificate. Serves the public site and the browser app as files. Forwards only `/api/` to Django, after reading the whole request (1 MB at most). The only container with open ports. |
 | `web` | Django with Django Ninja, under Gunicorn with two synchronous workers | The REST API. On start it runs Django's deploy check, including a check that SQLite's full-text search works, then the database migrations. |
 | `worker` | The same image as `web` | Background and scheduled jobs through Django's Tasks framework; 0.1 has no jobs of its own yet. A lock on the data volume refuses a second worker. |
 | Browser app | Vue 3, built by Vite into static files | The member portal and staff admin, under `/app/`. In 0.1 it is a shell with one page. |
@@ -99,7 +99,7 @@ Where a request goes:
 | `/app/…` | Caddy | The browser app's page; the app then shows the right view |
 | Anything else | Caddy | The generated public site on the site volume. Empty in 0.1. |
 
-Every container runs as a user without root rights, on a read-only file system, with all Linux capabilities dropped and no way to gain privileges. The application has no access to Docker.
+Every container runs as a user without root rights, on a read-only file system, with all Linux capabilities dropped and no way to gain privileges. The application has no access to Docker. The web server's image holds nothing but Caddy, its settings, the browser app, root certificates and MIME types: no shell, no package manager and no libraries.
 
 ## The public site is files, not an application
 
@@ -207,7 +207,7 @@ Every change goes through a pull request, and these checks run on it. The rulese
 | Installer rehearsal | On a fresh Ubuntu 24.04 runner, runs the installer's own steps after its signature checks, twice, with images built from the commit, then the uninstaller both ways. A release's signatures and the pull by digest need a release, so the Release workflow's own test install covers those. |
 | Page checks | Opens every page in a browser. Tests it against the automated WCAG 2.2 A and AA rules at a desktop and a phone width, and checks that it works under the real content security policy and loads nothing from another origin |
 | ZAP baseline | A passive security scan of the running bundle |
-| Image scan | Fails on a vulnerability rated high or critical for which a fix exists, in either container image |
+| Image scan | Fails on a vulnerability rated high or critical for which a fix exists, in either container image. None is set aside: each one is fixed. |
 | CodeQL | Static analysis of the Python, the TypeScript and the workflows |
 | Reproducible images | Two builds of the same commit must match |
 
@@ -233,6 +233,7 @@ The main choices, with the reason that the record gives for each. Where the reco
 | Releases reach the pilot first, the public 3 days later | A release can be pulled before other installs take it | §8 |
 | Ubuntu 24.04 LTS as the one supported server | Every release is test-installed on the system churches run | §10, §12 |
 | Install scripts in Python, standard library only | Tested and type-checked like the rest; nothing to install first | §10 |
+| Caddy built by the project from Caddy's source, on an empty image; Debian's fixes taken from a fixed snapshot | Every high or critical advisory with a fix is fixed, even before Caddy or the Python image publishes the fix, and both images stay reproducible. The web server's image has no operating-system package that could carry an advisory. | §2, §7 (19 December 2026) |
 | The installer checks everything before it changes the server, and a new server takes it from the repository at the release's tag | A failed check must leave the server as it was. A file attached to a release can be replaced by anyone who may edit the release; a tag cannot be moved without the owner's key. | §10 (15 December 2026) |
 | No third-party content on any page | Security rule 3; enforced by the content security policy and checked on every page | `scope-decisions.md` §4 |
 | AGPL-3.0 | The record states no reason. What the license requires: whoever runs a changed version for other people must offer them its source, which the app's footer links to. | `scope-decisions.md` §2 |
@@ -243,7 +244,7 @@ The main choices, with the reason that the record gives for each. Where the reco
 |---|---|
 | `backend/` | The Django project: settings, the API, the task worker, tests |
 | `frontend/` | The browser app, its tests and the page checks |
-| `deploy/` | The two Dockerfiles, Caddy's configuration, the smoke test, the install and uninstall scripts, and the rehearsal that CI runs them with |
+| `deploy/` | The two Dockerfiles, the module Caddy is built from, Caddy's configuration, the smoke test, the install and uninstall scripts, and the rehearsal that CI runs them with |
 | `tools/` | Release tooling and checks that run in CI |
 | `docs/` | Decisions, the plan and the guides |
 | `.github/` | The workflows |
