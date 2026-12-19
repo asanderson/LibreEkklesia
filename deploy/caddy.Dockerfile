@@ -1,6 +1,7 @@
 # The web server image: Caddy with the built browser app (docs/stack-decisions.md, section 7).
 # Build from the repository root: docker build --file deploy/caddy.Dockerfile .
-# Base images are pinned by digest and were at least 7 days old when chosen (section 2).
+# Base images are pinned by digest and were at least 7 days old when chosen, apart from a release
+# taken for its security fixes (section 2).
 # Releases build it with tools/release_images.py, and two builds of one commit must give the same
 # image (docs/releasing.md): nothing here may depend on when or where it is built.
 
@@ -19,24 +20,56 @@ ARG VITE_SOURCE_URL=
 # in it can fetch or send anything.
 RUN --network=none pnpm run build
 
-FROM caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
-COPY deploy/Caddyfile /etc/caddy/Caddyfile
-COPY --from=app /src/frontend/dist /srv/app
-ENV LIBREEKKLESIA_HOST=localhost
-# Validating provisions Caddy's local certificate authority, so it runs against throwaway
-# storage: no key may end up in the image.
-RUN XDG_DATA_HOME=/tmp/caddy-validate XDG_CONFIG_HOME=/tmp/caddy-validate \
-        caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile \
-    && rm -rf /tmp/caddy-validate
-# Caddy runs as its own user, written straight into /etc/passwd and /etc/group, because adduser
-# would also record the day of the build; the grep stops the build if the name or the ID is
-# taken already, as adduser would. New volumes for its certificates take this ownership, in place
-# of the base image's world-writable folders; /srv/site is the mount point for the public site,
-# which the web container writes and Caddy only reads.
-RUN ! grep -qE '^caddy:|^[^:]*:[^:]*:10002:' /etc/passwd /etc/group \
-    && echo "caddy:x:10002:" >> /etc/group \
-    && echo "caddy:x:10002:10002::/home/caddy:/sbin/nologin" >> /etc/passwd \
-    && mkdir -p /data/caddy /config/caddy /srv/site \
-    && chown -R caddy:caddy /data /config \
-    && chmod 0700 /data/caddy /config/caddy
+# Caddy, built from its source the way its own releases are built (.goreleaser.yml at v2.11.9): a
+# module named caddy around Caddy's cmd/caddy/main.go, without cgo, with -trimpath, the tags
+# nobadger, nomysql and nopgx, and -s -w. deploy/caddy/go.mod names the module versions and
+# go.sum their hashes, and go refuses a download whose hash differs. Building Caddy here lets the
+# image take a Go or module release with security fixes before Caddy publishes one (owner,
+# 19 December 2026: every HIGH or CRITICAL advisory with a fix is fixed).
+FROM golang:1.27.5-trixie@sha256:7431b4b97b9492df0caa432bb1ea7f2c82c7018d2f7a19ae682695d521b74ac2 AS caddy
+ENV CGO_ENABLED=0 \
+    GOTOOLCHAIN=local \
+    GOFLAGS=-mod=readonly
+WORKDIR /src/caddy
+COPY deploy/caddy/go.mod deploy/caddy/go.sum deploy/caddy/main.go ./
+RUN go mod download
+# Compiling runs no code from the modules, and it needs no network either.
+RUN --network=none GOPROXY=off \
+    go build -trimpath -tags nobadger,nomysql,nopgx -ldflags '-s -w' -o /out/caddy .
+
+# Everything the web server runs with, laid out for an image that holds nothing else: no shell,
+# no package manager and no libraries, so no package in it can carry an advisory. The root
+# certificates, which Caddy needs to reach Let's Encrypt, and the MIME types come from Debian, in
+# the Go image.
+FROM caddy AS rootfs
+COPY deploy/Caddyfile /rootfs/etc/caddy/Caddyfile
+COPY --from=app /src/frontend/dist /rootfs/srv/app
+# Caddy runs as its own user, written straight into /etc/passwd and /etc/group. New volumes for
+# its certificates take the ownership of /data and /config; /srv/site is the mount point for the
+# public site, which the web container writes and Caddy only reads.
+RUN mkdir -p /rootfs/usr/bin /rootfs/etc/ssl/certs /rootfs/data/caddy /rootfs/config/caddy \
+        /rootfs/srv/site /rootfs/tmp \
+    && cp /out/caddy /rootfs/usr/bin/caddy \
+    && cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt \
+    && cp /etc/mime.types /rootfs/etc/mime.types \
+    && printf 'root:x:0:0:root:/root:/sbin/nologin\ncaddy:x:10002:10002::/home/caddy:/sbin/nologin\n' \
+        > /rootfs/etc/passwd \
+    && printf 'root:x:0:\ncaddy:x:10002:\n' > /rootfs/etc/group \
+    && chown -R 10002:10002 /rootfs/data /rootfs/config \
+    && chmod 0700 /rootfs/data/caddy /rootfs/config/caddy \
+    && chmod 1777 /rootfs/tmp
+# Validating provisions Caddy's local certificate authority, so it runs here, against throwaway
+# storage: only /rootfs goes into the image.
+RUN LIBREEKKLESIA_HOST=localhost XDG_DATA_HOME=/tmp/caddy-validate XDG_CONFIG_HOME=/tmp/caddy-validate \
+    /rootfs/usr/bin/caddy validate --config /rootfs/etc/caddy/Caddyfile --adapter caddyfile
+
+FROM scratch
+COPY --from=rootfs /rootfs/ /
+ENV PATH=/usr/bin \
+    XDG_CONFIG_HOME=/config \
+    XDG_DATA_HOME=/data \
+    LIBREEKKLESIA_HOST=localhost
+WORKDIR /srv
 USER 10002:10002
+EXPOSE 80 443 443/udp
+CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
