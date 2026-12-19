@@ -22,22 +22,22 @@
   "dependencies": {
     "openapi-fetch": "0.17.0",
     "vue": "3.5.47",
-    "vue-i18n": "11.4.25",
+    "vue-i18n": "11.4.29",
     "vue-router": "4.6.5"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
-    "@playwright/test": "1.65.2",
-    "@types/node": "22.20.7",
+    "@playwright/test": "1.66.0",
+    "@types/node": "22.20.8",
     "@vitejs/plugin-vue": "6.1.1",
     "axe-core": "4.14.1",
-    "eslint": "10.16.0",
+    "eslint": "10.17.0",
     "eslint-plugin-vue": "10.13.0",
     "openapi-typescript": "7.13.0",
     "typescript": "5.9.3",
-    "typescript-eslint": "8.74.0",
-    "vite": "8.4.1",
+    "typescript-eslint": "8.75.0",
+    "vite": "8.4.2",
     "vitest": "5.1.2",
-    "vue-tsc": "3.3.14"
+    "vue-tsc": "3.4.1"
   }
 }
