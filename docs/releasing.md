@@ -87,7 +87,7 @@ jq -r '.sboms + .files | to_entries[] | "\(.value | ltrimstr("sha256:"))  \(.key
 
 The script stops at the first check that fails. The `jq -e` line matters: the signature ties `release.json` to its tag, so a `release.json` copied from another release fails there.
 
-To rebuild a release's images and compare them with `release.json`, on an x86-64 machine with git, Python 3.12 or newer, and Docker with buildx:
+To rebuild a release's images and compare them with `release.json`, on an x86-64 machine with git, Python 3.12 or newer, and Docker with buildx, which can reach the places the builds take their pinned parts from: Docker Hub, PyPI, npm's registry, Go's module proxy and `snapshot.debian.org`:
 
 ```bash
 git clone https://github.com/asanderson/LibreEkklesia.git && cd LibreEkklesia
@@ -129,5 +129,6 @@ What the installer (`deploy/install.py`) does today, in steps 1 to 4, and what P
 - The BuildKit pin is updated by Dependabot. A newer BuildKit may give different digests for commits from then on, never for earlier ones.
 - cosign's version and hash sit in `.github/actions/cosign/action.yml`, and Trivy's image in `.github/scans/scanners.Dockerfile`. The Release workflow, the Promote workflow and the image scan share them. The installer pins the same cosign in `deploy/install.py`; `tools/check_pins.py` fails when the two differ.
 - `tools/release_images.py` holds the signing identity that the workflows check. Its tests check that the check above uses every option, and that no other workflow can call the Release workflow.
+- When the image scan fails on an advisory with a fix, fix it; none is set aside (`stack-decisions.md`, section 2). The web image takes Debian's fixes when the snapshot time in `deploy/web.Dockerfile` moves forward. Caddy takes a fixed module with `go get <module>@<version>` and `go mod tidy` in `deploy/caddy`, and a fixed Go with a newer Go image in `deploy/caddy.Dockerfile`. A fixed Python image, Caddy release or Go image also comes as a Dependabot update.
 - When "Reproducible images" fails, something in an image depends on when or where it was built. Find what differs between the two builds' archives, such as a file's time, an order or a generated value, and make it come from the commit instead.
 - Sigstore's transparency log is public: the owner can watch it for signatures made with this workflow's identity, to spot a release that shouldn't exist.
