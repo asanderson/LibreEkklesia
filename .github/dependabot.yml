@@ -89,9 +89,7 @@ updates:
       default-days: 7
     groups:
       # CodeQL refuses to run when its init and analyze steps use different releases, so every
-      # CodeQL update moves both in one pull request: version updates and security updates.
+      # CodeQL update moves both in one pull request. Actions pinned by commit get no security
+      # updates from Dependabot, so this group covers every CodeQL update it proposes.
       codeql:
-        patterns: ["github/codeql-action*"]
-      codeql-security:
-        applies-to: security-updates
-        patterns: ["github/codeql-action*"]
+        patterns: ["github/codeql-action", "github/codeql-action/*"]
