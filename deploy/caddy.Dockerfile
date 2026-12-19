@@ -33,9 +33,9 @@ ENV CGO_ENABLED=0 \
     GOPROXY=https://proxy.golang.org
 WORKDIR /src/caddy
 COPY deploy/caddy/go.mod deploy/caddy/go.sum deploy/caddy/main.go ./
-# Only Go's module proxy, never a version control host, and go.sum must already name every
-# module: the download may not add a hash of its own.
-RUN cp go.sum /tmp/go.sum && go mod download && cmp go.sum /tmp/go.sum
+# Only Go's module proxy, never a version control host, and go.mod and go.sum must already name
+# every module: the download may not add a requirement or a hash of its own.
+RUN cp go.mod go.sum /tmp/ && go mod download && cmp go.mod /tmp/go.mod && cmp go.sum /tmp/go.sum
 # Compiling runs no code from the modules, and it needs no network either.
 RUN --network=none GOPROXY=off \
     go build -trimpath -tags nobadger,nomysql,nopgx -ldflags '-s -w' -o /out/caddy .
