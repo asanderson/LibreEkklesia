@@ -29,7 +29,12 @@ RUN set -eux; \
     sha256sum /etc/passwd /etc/group /etc/shadow /etc/gshadow > /tmp/accounts.sha256; \
     apt-get --error-on=any -o Acquire::Check-Valid-Until=false -o Acquire::Languages=none \
         -o Acquire::Retries=5 update; \
-    (cd /var/lib/apt/lists && sha256sum ./*_InRelease); \
+    test "$(find /var/lib/apt/lists -name '*_InRelease' | wc -l)" -eq 3; \
+    printf '%s\n' \
+        "bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870  snapshot.debian.org_archive_debian_${snapshot}_dists_trixie_InRelease" \
+        "01c6b6a0da7f5355a4a928cd15abd0da9c64c4bb45915ebf5cc991a14963582e  snapshot.debian.org_archive_debian_${snapshot}_dists_trixie-updates_InRelease" \
+        "67719dfef06a0cc2781ceffc03c644a4c6ab500ffb1c231f879bc2bab24e4a5c  snapshot.debian.org_archive_debian-security_${snapshot}_dists_trixie-security_InRelease" \
+        | (cd /var/lib/apt/lists && sha256sum --check --strict -); \
     DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 \
         -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
         upgrade --yes --no-install-recommends --with-new-pkgs; \
