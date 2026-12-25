@@ -1,0 +1,47 @@
+# GitHub's own outbound-proxy listens on 127.0.0.2:443 on some of its runners, and Linux then
+# refuses a bind of 0.0.0.0:443, which is how Docker publishes compose.yaml's 443:443: "failed to
+# bind host port for 0.0.0.0:443 ... address already in use" (actions/runner-images#15496, #77).
+# A bind to one other address does not clash. So the jobs that start the bundle have Docker
+# publish ports on one address that their checks reach: 127.0.0.1, or the default bridge's
+# gateway for a container that reaches the bundle through Docker's host gateway. compose.yaml
+# keeps Docker's default, every address, for servers. The Release workflow's install job has no
+# checkout, so it repeats these steps (.github/workflows/release.yml).
+name: Publish ports on one address
+description: Makes Docker publish ports on one address, and restarts Docker.
+
+inputs:
+  address:
+    description: An IPv4 address, or host-gateway for the default bridge's gateway.
+    required: true
+
+outputs:
+  address:
+    description: The address Docker now publishes ports on.
+    value: ${{ steps.publish.outputs.address }}
+
+runs:
+  using: composite
+  steps:
+    - name: Make Docker publish ports on one address
+      id: publish
+      shell: bash
+      env:
+        ADDRESS: ${{ inputs.address }}
+      run: |
+        if [[ $ADDRESS == host-gateway ]]; then
+          ADDRESS=$(docker network inspect bridge --format '{{json .IPAM.Config}}' \
+            | jq --raw-output 'map(.Gateway // empty | select(test("^[0-9.]+$"))) | first // empty')
+        fi
+        if ! python3 -I -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$ADDRESS" 2> /dev/null; then
+          echo "::error::Not an IPv4 address: '$ADDRESS'"
+          exit 1
+        fi
+        # Docker's daemon.json, with its other settings kept: the daemon's "ip" option is the
+        # address of every published port that names none.
+        config=/etc/docker/daemon.json
+        if sudo test -s "$config"; then sudo cat "$config"; else echo '{}'; fi \
+          | jq --arg address "$ADDRESS" '.ip = $address' > "$RUNNER_TEMP/daemon.json"
+        sudo install -D --mode 0644 "$RUNNER_TEMP/daemon.json" "$config"
+        sudo systemctl restart docker
+        docker info --format '{{.ServerVersion}}' > /dev/null
+        echo "address=$ADDRESS" >> "$GITHUB_OUTPUT"
