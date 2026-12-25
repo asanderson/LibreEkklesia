@@ -30,6 +30,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Docker publishes the bundle's ports on 127.0.0.1, which every check here reaches, instead
+      # of on every address (#77, .github/actions/publish-ports).
+      - name: Publish ports on 127.0.0.1
+        uses: ./.github/actions/publish-ports
+        with:
+          address: 127.0.0.1
+
       - name: Run the backend tests inside the web image
         run: docker build --file deploy/web.Dockerfile --target test .
 
@@ -104,6 +111,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Docker publishes the bundle's ports on 127.0.0.1, which every check here reaches, instead
+      # of on every address (#77, .github/actions/publish-ports).
+      - name: Publish ports on 127.0.0.1
+        uses: ./.github/actions/publish-ports
+        with:
+          address: 127.0.0.1
 
       - name: Build the images
         run: |

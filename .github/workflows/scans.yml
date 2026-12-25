@@ -34,6 +34,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Docker publishes the bundle's ports on 127.0.0.1, which every check here reaches, instead
+      # of on every address (#77, .github/actions/publish-ports).
+      - name: Publish ports on 127.0.0.1
+        uses: ./.github/actions/publish-ports
+        with:
+          address: 127.0.0.1
+
       - name: Write a throwaway .env
         run: |
           {
@@ -100,6 +107,15 @@ jobs:
         with:
           persist-credentials: false
 
+      # ZAP reaches the bundle through Docker's host gateway, so Docker publishes the bundle's
+      # ports on the default bridge's gateway instead of on every address (#77,
+      # .github/actions/publish-ports).
+      - name: Publish ports on the default bridge's gateway
+        id: ports
+        uses: ./.github/actions/publish-ports
+        with:
+          address: host-gateway
+
       - name: Write a throwaway .env
         run: |
           {
@@ -108,10 +124,12 @@ jobs:
           } > .env
 
       - name: Start the bundle
+        env:
+          ADDRESS: ${{ steps.ports.outputs.address }}
         run: |
           docker compose up --build --detach --wait
           for _ in $(seq 60); do
-            curl --silent --fail --insecure --resolve "$SITE:443:127.0.0.1" \
+            curl --silent --fail --insecure --resolve "$SITE:443:$ADDRESS" \
               "https://$SITE/api/health" && exit 0
             sleep 2
           done
