@@ -1,0 +1,109 @@
+# Temporary, for #77: shows the clash and the fix on any runner, with a Docker Compose project as
+# the bundle has, by holding port 443 on one loopback address as GitHub's outbound-proxy does on
+# some runners. Removed before review.
+name: Port proof
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    name: Port clash proof (temporary)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      IMAGE: python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+      COMPOSE_FILE: /tmp/port-proof/compose.yaml
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: What listens on port 443 on this runner
+        run: |
+          sudo ss -ltnp 'sport = :443'
+          docker version --format '{{.Server.Version}}'
+          docker compose version
+
+      - name: Hold 127.0.0.3:443, and write a Compose project that publishes 443:443
+        run: |
+          sudo nohup python3 -I -c 'import socket, time; s = socket.socket(); s.bind(("127.0.0.3", 443)); s.listen(); time.sleep(1800)' > /dev/null 2>&1 &
+          for _ in $(seq 20); do
+            grep -q '127.0.0.3:443' <<< "$(sudo ss -ltn 'sport = :443')" && break
+            sleep 0.5
+          done
+          sudo ss -ltnp 'sport = :443'
+          mkdir -p "$(dirname "$COMPOSE_FILE")"
+          cat > "$COMPOSE_FILE" <<'EOF'
+          name: proof
+          services:
+            probe:
+              image: ${IMAGE}
+              command: ["python3", "-m", "http.server", "443"]
+              ports:
+                - "443:443"
+          EOF
+          docker pull --quiet "$IMAGE"
+
+      - name: With Docker's ip option alone, as the first fix had, Compose still binds 0.0.0.0:443
+        run: |
+          echo '{"ip": "127.0.0.1"}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl restart docker
+          if docker compose up --detach; then
+            echo "::error::Compose published 443 although 127.0.0.3:443 is held"
+            exit 1
+          fi
+          docker compose down --volumes
+
+      - name: Publish ports on 127.0.0.1
+        uses: ./.github/actions/publish-ports
+        with:
+          address: 127.0.0.1
+
+      - name: Compose now publishes on 127.0.0.1, which answers
+        run: |
+          sudo cat /etc/docker/daemon.json
+          docker compose up --detach
+          docker compose port probe 443
+          curl --silent --show-error --fail --retry 10 --retry-delay 1 --retry-all-errors \
+            --output /dev/null --write-out '%{http_code}\n' http://127.0.0.1:443/
+          docker compose down --volumes
+
+      - name: Publish ports on the default bridge's gateway
+        id: gateway
+        uses: ./.github/actions/publish-ports
+        with:
+          address: host-gateway
+
+      - name: Compose now publishes on the gateway, which a container on the default bridge reaches
+        env:
+          ADDRESS: ${{ steps.gateway.outputs.address }}
+        run: |
+          echo "gateway: $ADDRESS"
+          docker compose up --detach
+          docker compose port probe 443
+          curl --silent --show-error --fail --retry 10 --retry-delay 1 --retry-all-errors \
+            --output /dev/null --write-out '%{http_code}\n' "http://$ADDRESS:443/"
+          docker run --rm --add-host "probe:host-gateway" "$IMAGE" python3 -c \
+            'import urllib.request; print(urllib.request.urlopen("http://probe:443/", timeout=10).status)'
+          docker compose down --volumes
+
+      - name: The Release workflow's copy of the steps works too
+        run: |
+          set -o pipefail
+          config=/etc/docker/daemon.json
+          if sudo test -s "$config"; then sudo cat "$config"; else echo '{}'; fi \
+            | jq '.ip = "127.0.0.1"
+                | .["default-network-opts"].bridge["com.docker.network.bridge.host_binding_ipv4"] = "127.0.0.1"' \
+            > "$RUNNER_TEMP/daemon.json"
+          sudo install -D --mode 0644 "$RUNNER_TEMP/daemon.json" "$config"
+          sudo systemctl restart docker
+          docker info --format '{{.ServerVersion}}' > /dev/null
+          sudo cat "$config"
+          docker compose up --detach
+          docker compose port probe 443
+          docker compose down --volumes
