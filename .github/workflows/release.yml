@@ -370,7 +370,9 @@ jobs:
           set -o pipefail
           config=/etc/docker/daemon.json
           if sudo test -s "$config"; then sudo cat "$config"; else echo '{}'; fi \
-            | jq '.ip = "127.0.0.1"' > "$RUNNER_TEMP/daemon.json"
+            | jq '.ip = "127.0.0.1"
+                | .["default-network-opts"].bridge["com.docker.network.bridge.host_binding_ipv4"] = "127.0.0.1"' \
+            > "$RUNNER_TEMP/daemon.json"
           sudo install -D --mode 0644 "$RUNNER_TEMP/daemon.json" "$config"
           sudo systemctl restart docker
           docker info --format '{{.ServerVersion}}' > /dev/null
