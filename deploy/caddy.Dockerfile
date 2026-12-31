@@ -26,7 +26,7 @@ RUN --network=none pnpm run build
 # go.sum their hashes, and go refuses a download whose hash differs. Building Caddy here lets the
 # image take a Go or module release with security fixes before Caddy publishes one (owner,
 # 19 December 2026: every HIGH or CRITICAL advisory with a fix is fixed).
-FROM golang:1.27.5-trixie@sha256:7431b4b97b9492df0caa432bb1ea7f2c82c7018d2f7a19ae682695d521b74ac2 AS caddy
+FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS caddy
 ENV CGO_ENABLED=0 \
     GOTOOLCHAIN=local \
     GOFLAGS=-mod=readonly \
