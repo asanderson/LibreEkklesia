@@ -2,7 +2,11 @@
 # New releases wait 7 days (10080 minutes) before they can be installed.
 minimumReleaseAge: 10080
 # Security fixes skip the wait: list the package here, with the reason, in the same pull request.
-minimumReleaseAgeExclude: []
+minimumReleaseAgeExclude:
+  # Fixes for GHSA-p9q2-3w37-w9wr, GHSA-69rp-mmxg-f33g and GHSA-x3pc-7mcg-p4r2 (denial of
+  # service in ESLint's glob matching), published 25 December 2026.
+  - minimatch@11.0.25
+  - '@isaacs/nonrecursive-glob-match@1.1.13'
 # Pin exact versions in package.json; the lockfile adds integrity hashes.
 saveExact: true
 # Dependency install scripts stay off; allow a package here by name, with a reason.
