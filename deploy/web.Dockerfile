@@ -4,7 +4,7 @@
 # Releases build it with tools/release_images.py, and two builds of one commit must give the same
 # image (docs/releasing.md): nothing here may depend on when or where it is built.
 
-FROM python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS base
+FROM python:3.13.18-slim-trixie@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS base
 # Debian publishes security fixes before the Python image is rebuilt with them, and every HIGH or
 # CRITICAL advisory with a fix is fixed (owner, 19 December 2026). So the base takes every update
 # that Debian's snapshot archive held at one fixed time: every build, now or later, installs the
